@@ -91,6 +91,12 @@ func (s *Store) ScheduleRetry(ctx context.Context, id, attempt int64, at time.Ti
 	return changed(result, err, "queue attempt is not running or has changed")
 }
 
+func (s *Store) RetryIfRunning(ctx context.Context, id, attempt int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE sync_queue SET status='waiting',retry_at=NULL WHERE id=? AND attempts=? AND status='running'
+		AND NOT EXISTS(SELECT 1 FROM transfer_attempts WHERE queue_id=? AND phase!='confirmed')`, id, attempt, id)
+	return err
+}
+
 // RecoverInterrupted is called at controller startup, before dispatching work.
 func (s *Store) RecoverInterrupted(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, "UPDATE sync_queue SET status = 'needs_verification' WHERE status = 'running'")

@@ -72,7 +72,7 @@ func (m message) validShape() bool {
 	switch m.Type {
 	case "hello":
 		return m.Root == "" && m.File == nil && m.Issue == nil && m.Code == ""
-	case "scan":
+	case "scan", "directory", "inventory-root":
 		return !negotiation && m.Root != "" && m.File == nil && m.Issue == nil && m.Code == ""
 	case "file":
 		return !negotiation && m.Root == "" && m.File != nil && m.Issue == nil && m.Code == ""

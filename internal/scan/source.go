@@ -32,7 +32,7 @@ func OpenSource(rootPath, path string, expected File) (*Source, error) {
 		return nil, errors.New("invalid source observation")
 	}
 	for _, part := range strings.Split(path, "/") {
-		if IsTransferReservedName(part) {
+		if IsManagedName(part) {
 			return nil, errors.New("reserved transfer path")
 		}
 	}

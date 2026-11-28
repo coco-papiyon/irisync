@@ -24,7 +24,10 @@ const (
 	Rejected RecoveryStatus = "rejected"
 )
 
-type Receiver struct{ Root, Ledger string }
+type Receiver struct {
+	Root, Ledger string
+	Backup       scan.BackupPolicy
+}
 
 type Staged struct {
 	request  TransferRequest
@@ -32,9 +35,19 @@ type Staged struct {
 	db       *state.Store
 	evidence state.ReceiverRecord
 	file     *os.File
+	area     *scan.BackupArea
+	old      *os.File
 }
 
 func (s *Staged) Close() {
+	if s.old != nil {
+		_ = s.old.Close()
+		s.old = nil
+	}
+	if s.area != nil {
+		s.area.Close()
+		s.area = nil
+	}
 	if s.file != nil {
 		_ = s.file.Close()
 		s.file = nil
@@ -106,7 +119,10 @@ func (r Receiver) Stage(ctx context.Context, req TransferRequest, receive func(i
 	if err != nil {
 		return nil, err
 	}
-	if obs.File != nil || obs.Other {
+	if req.mutation() && (!sameObservation(obs.File, req.Previous) || obs.Other) {
+		return nil, scan.ErrOwnership
+	}
+	if !req.mutation() && (obs.File != nil || obs.Other) {
 		// No parent or artifact has been opened for writing. Preserve the
 		// rejection so the controller can reobserve even after disconnection.
 		if err := db.BeginReceiver(ctx, state.ReceiverRecord{Request: raw, RootID: obs.RootID, Rejected: true}); err != nil {
@@ -114,7 +130,7 @@ func (r Receiver) Stage(ctx context.Context, req TransferRequest, receive func(i
 		}
 		return nil, scan.ErrTargetExists
 	}
-	t, err = scan.OpenTarget(r.Root, req.Path, true)
+	t, err = scan.OpenTarget(r.Root, req.Path, !req.mutation())
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +145,14 @@ func (r Receiver) Stage(ctx context.Context, req TransferRequest, receive func(i
 	if err = db.BeginReceiver(ctx, e); err != nil {
 		return nil, err
 	}
-	f, err = t.Create(temp)
+	if req.Delete {
+		return r.prepareMutation(ctx, &Staged{request: req, target: t, db: db, evidence: e})
+	}
+	if req.mutation() {
+		f, err = t.CreateStaging(temp)
+	} else {
+		f, err = t.Create(temp)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -158,11 +181,15 @@ func (r Receiver) Stage(ctx context.Context, req TransferRequest, receive func(i
 	if err = db.SaveReceiver(ctx, e); err != nil {
 		return nil, err
 	}
-	return &Staged{request: req, target: t, db: db, evidence: e, file: f}, nil
+	staged := &Staged{request: req, target: t, db: db, evidence: e, file: f}
+	if req.mutation() {
+		return r.prepareMutation(ctx, staged)
+	}
+	return staged, nil
 }
 
 func (s *Staged) Discard() error {
-	if s.evidence.Published {
+	if s.evidence.Published || s.evidence.Mutation != nil && s.evidence.Mutation.MayMove {
 		return ErrResultUnknown
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -188,14 +215,29 @@ func (s *Staged) discard(ctx context.Context) error {
 }
 
 func (s *Staged) Publish(ctx context.Context) error {
-	if s.evidence.Rejected || s.evidence.Published || s.file == nil {
+	if s.evidence.Rejected || s.evidence.Published || (!s.request.Delete && s.file == nil) {
 		return ErrProtocol
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	temp, proof := s.request.Names()
+	if s.request.mutation() {
+		if err := s.moveExisting(ctx); err != nil {
+			return err
+		}
+		if s.request.Delete {
+			if err := s.target.Absent(); err != nil {
+				return errors.Join(ErrResultUnknown, err)
+			}
+			s.evidence.Published = true
+			return s.db.SaveReceiver(ctx, s.evidence)
+		}
+	}
 	if err := s.target.Publish(s.file, temp); err != nil {
+		if s.request.mutation() {
+			return errors.Join(ErrResultUnknown, err)
+		}
 		return err
 	}
 	if err := s.target.VerifyPublished(ctx, proof, s.evidence.Identity, s.request.Expected); err != nil {
@@ -216,6 +258,11 @@ func (r Receiver) accept(ctx context.Context, in io.Reader, out io.Writer, req T
 		return replyFailure(out, req.ID, err)
 	}
 	defer staged.Close()
+	if req.Delete {
+		if err := sendControl(out, "ready", req.ID, nil, nil); err != nil {
+			return errors.Join(err, staged.Discard())
+		}
+	}
 	if err := sendControl(out, "staged", req.ID, nil, nil); err != nil {
 		return errors.Join(err, staged.Discard())
 	}
@@ -283,6 +330,9 @@ func (r Receiver) reconcile(ctx context.Context, req TransferRequest, step strin
 	}
 	if !bytes.Equal(raw, e.Request) {
 		return "", scan.ErrOwnership
+	}
+	if req.mutation() {
+		return r.reconcileMutation(ctx, req, step, db, e)
 	}
 	if e.Rejected && e.ParentID == "" && step != "cleanup" {
 		obs, err := scan.Observe(ctx, r.Root, req.Path)

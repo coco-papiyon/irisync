@@ -140,6 +140,10 @@ func phase(ctx context.Context, stopSession context.CancelFunc, timeout time.Dur
 }
 
 func receiveScan(in io.Reader) (scan.Result, error) {
+	return receiveInventory(in, nil)
+}
+
+func receiveInventory(in io.Reader, dirs *[]string) (scan.Result, error) {
 	result := scan.Result{Files: []scan.File{}, Issues: []scan.Issue{}}
 	seen := make(map[string]bool)
 	var responseBytes int
@@ -156,6 +160,12 @@ func receiveScan(in io.Reader) (scan.Result, error) {
 			return scan.Result{}, ErrScanTooLarge
 		}
 		switch msg.Type {
+		case "directory":
+			if dirs == nil || seen[msg.Root] || scan.ValidateRelativePath(msg.Root) != nil {
+				return scan.Result{}, ErrProtocol
+			}
+			seen[msg.Root] = true
+			*dirs = append(*dirs, msg.Root)
 		case "file":
 			file := msg.File
 			if file == nil || file.Size == nil || *file.Size < 0 || file.ModTime == nil ||

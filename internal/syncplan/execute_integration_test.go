@@ -52,7 +52,19 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 	} else {
 		p.Close()
 	}
-	rules, err := json.Marshal([]remote.TransferRule{{Pair: "pair", Root: agent, Ledger: agentLedger, Directions: []remote.Direction{remote.Upload, remote.Download}}})
+	backup := scan.BackupPolicy{Token: "test-backup-identity", Cooperative: true}
+	for _, root := range []string{local, agent} {
+		dir := filepath.Join(root, scan.BackupDirectory)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for name, contents := range map[string]string{scan.BackupMarker: backup.Token, scan.BackupLock: ""} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	rules, err := json.Marshal([]remote.TransferRule{{Pair: "pair", Root: agent, Ledger: agentLedger, Directions: []remote.Direction{remote.Upload, remote.Download}, Backup: backup}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +101,7 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	e := Executor{Store: store, LocalLedger: localLedger}
+	e := Executor{Store: store, LocalLedger: localLedger, LocalBackup: backup}
 	pair := config.Pair{ID: "pair", LocalPath: local, RemotePath: agent, SSH: config.SSH{Host: "fixture", UseSSHConfig: true}}
 	for _, tt := range []struct {
 		name   string
@@ -210,4 +222,79 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 			t.Fatalf("recovered baseline: %+v %t %v", got, found, err)
 		}
 	})
+	t.Run("replace and delete in both directions", func(t *testing.T) {
+		for _, side := range []struct{ root, name string }{{local, "upload"}, {agent, "download"}} {
+			if err := os.WriteFile(filepath.Join(side.root, side.name), []byte("updated "+side.name), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		report, err := e.RunOnce(ctx, pair)
+		if err != nil || report.Applied != 2 || report.Unresolved != 0 {
+			t.Fatalf("replace: %+v: %v", report, err)
+		}
+		backupHas(t, agent, bytes.Repeat([]byte("transfer"), 20000))
+		backupHas(t, local, nil)
+		for _, side := range []struct{ root, name string }{{local, "upload"}, {agent, "download"}} {
+			if err := os.Remove(filepath.Join(side.root, side.name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		report, err = e.RunOnce(ctx, pair)
+		if err != nil || report.Applied != 2 || report.Unresolved != 0 {
+			t.Fatalf("delete: %+v: %v", report, err)
+		}
+		for _, side := range []struct{ root, name string }{{agent, "upload"}, {local, "download"}} {
+			if _, err := os.Stat(filepath.Join(side.root, side.name)); !os.IsNotExist(err) {
+				t.Fatalf("deleted file: %v", err)
+			}
+			f, ok, err := store.Baseline(ctx, pair.ID, side.name)
+			if err != nil || !ok || !f.Deleted {
+				t.Fatalf("tombstone: %+v %v %v", f, ok, err)
+			}
+			backupHas(t, side.root, []byte("updated "+side.name))
+		}
+		backupHas(t, agent, bytes.Repeat([]byte("transfer"), 20000))
+		backupHas(t, local, nil)
+	})
+	t.Run("initial conflict preserves losing content", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(local, "conflict"), []byte("local"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(agent, "conflict"), []byte("remote"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		configured := pair
+		configured.ConflictPriority = config.PreferRemote
+		report, err := e.RunOnce(ctx, configured)
+		if err != nil || report.Applied != 1 || report.Unresolved != 0 {
+			t.Fatalf("conflict: %+v %v", report, err)
+		}
+		result, err := os.ReadFile(filepath.Join(local, "conflict"))
+		if err != nil || string(result) != "remote" {
+			t.Fatalf("winner: %q %v", result, err)
+		}
+		backupHas(t, local, []byte("local"))
+	})
+}
+
+func backupHas(t *testing.T, root string, want []byte) {
+	t.Helper()
+	dir := filepath.Join(root, scan.BackupDirectory)
+	paths, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range paths {
+		if !strings.HasSuffix(p.Name(), ".backup") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, p.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(data, want) {
+			return
+		}
+	}
+	t.Fatal("expected backup is missing")
 }

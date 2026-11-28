@@ -11,6 +11,32 @@ import (
 
 var ErrResultUnknown = errors.New("transfer publication result needs verification")
 
+func (s *TransferSession) Inventory(ctx context.Context, r TransferRequest) (inventory scan.Inventory, err error) {
+	if !r.valid() {
+		return inventory, ErrProtocol
+	}
+	err = s.run(ctx, func() error {
+		if err := sendControl(s.in, "inventory", r.ID, &r, nil); err != nil {
+			return err
+		}
+		first, _, err := readMessage(s.out)
+		if err != nil {
+			return err
+		}
+		if first.Type != "inventory-root" {
+			return ErrProtocol
+		}
+		inventory.RootID = first.Root
+		inventory.Result, err = receiveInventory(s.out, &inventory.Directories)
+		return err
+	})
+	if err != nil {
+		return scan.Inventory{}, err
+	}
+	inventory.Complete = true
+	return inventory, nil
+}
+
 func (s *TransferSession) run(ctx context.Context, fn func() error) error {
 	if !s.used.CompareAndSwap(false, true) {
 		return ErrProtocol
@@ -49,19 +75,25 @@ func (s *TransferSession) Observe(ctx context.Context, r TransferRequest) (obs s
 // Upload streams one source to the agent, calling permit only after both sides
 // have checked the data. From that point unexpected errors require recovery.
 func (s *TransferSession) Upload(ctx context.Context, req, source TransferRequest, localRoot string, permit func() error) error {
-	if req.Direction != Upload || !req.validFile() || !source.validFile() || permit == nil {
+	if req.Direction != Upload || !req.validFile() || (!req.Delete && !source.validFile()) || permit == nil {
 		return ErrProtocol
 	}
 	var permitted atomic.Bool
 	err := s.run(ctx, func() error {
-		if err := sendControl(s.in, "stage", req.ID, &req, nil); err != nil {
+		step := "stage"
+		if req.mutation() {
+			step = "mutation-" + step
+		}
+		if err := sendControl(s.in, step, req.ID, &req, nil); err != nil {
 			return err
 		}
 		if err := expectControl(s.out, req.ID, "ready"); err != nil {
 			return err
 		}
-		if err := sendRootFile(ctx, s.in, localRoot, source); err != nil {
-			return err
+		if !req.Delete {
+			if err := sendRootFile(ctx, s.in, localRoot, source); err != nil {
+				return err
+			}
 		}
 		if err := expectControl(s.out, req.ID, "staged"); err != nil {
 			return err
@@ -106,6 +138,9 @@ func (s *TransferSession) Reconcile(ctx context.Context, req TransferRequest, st
 	case "inspect", "cleanup", "discard":
 	default:
 		return "", ErrProtocol
+	}
+	if req.mutation() {
+		step = "mutation-" + step
 	}
 	err = s.run(ctx, func() error {
 		if err := sendControl(s.in, step, req.ID, &req, nil); err != nil {

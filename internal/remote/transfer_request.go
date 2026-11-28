@@ -27,6 +27,8 @@ type TransferRequest struct {
 	Direction                    Direction
 	Expected                     scan.File
 	Limit                        int64
+	Previous                     *scan.File `json:",omitempty"`
+	Delete                       bool       `json:",omitempty"`
 }
 
 func (r TransferRequest) valid() bool {
@@ -37,7 +39,7 @@ func (r TransferRequest) valid() bool {
 		return false
 	}
 	for _, part := range strings.Split(r.Path, "/") {
-		if scan.IsTransferReservedName(part) {
+		if scan.IsManagedName(part) {
 			return false
 		}
 	}
@@ -45,19 +47,33 @@ func (r TransferRequest) valid() bool {
 }
 
 func (r TransferRequest) validFile() bool {
-	return r.valid() && r.RootID != "" && r.Expected.Path == r.Path && r.Expected.Size >= 0 &&
+	if !r.valid() || r.RootID == "" {
+		return false
+	}
+	if r.Previous != nil && (r.Previous.Path != r.Path || r.Previous.Size < 0 || r.Previous.ModTime.IsZero()) {
+		return false
+	}
+	if r.Delete {
+		return r.Previous != nil
+	}
+	return r.Expected.Path == r.Path && r.Expected.Size >= 0 &&
 		!r.Expected.ModTime.IsZero() && (r.Limit == 0 || r.Expected.Size <= r.Limit)
 }
+
+func (r TransferRequest) mutation() bool     { return r.Previous != nil }
+func (r TransferRequest) backupName() string { return ".irisync-transfer-" + r.ID + ".backup" }
+func (r TransferRequest) oldName() string    { return ".irisync-transfer-" + r.ID + ".old" }
 
 func (r TransferRequest) Names() (string, string) {
 	return ".irisync-transfer-" + r.ID + ".tmp", ".irisync-transfer-" + r.ID + ".proof"
 }
 
 type TransferRule struct {
-	Pair       string      `json:"pair"`
-	Root       string      `json:"root"`
-	Directions []Direction `json:"directions"`
-	Ledger     string      `json:"ledger"`
+	Pair       string            `json:"pair"`
+	Root       string            `json:"root"`
+	Directions []Direction       `json:"directions"`
+	Ledger     string            `json:"ledger"`
+	Backup     scan.BackupPolicy `json:"backup"`
 }
 
 type TransferPolicy map[string]TransferRule
@@ -215,6 +231,20 @@ func serveTransfer(ctx context.Context, in io.ReadCloser, out io.WriteCloser, po
 		return sendControl(out, "failed", req.ID, nil, nil)
 	}
 	switch control.Step {
+	case "inventory":
+		inventory, err := scan.ScanInventory(ctx, rule.Root)
+		if err != nil {
+			return writeMessage(out, message{Type: "failure", Code: "scan_failed"})
+		}
+		if err := writeMessage(out, message{Type: "inventory-root", Root: inventory.RootID}); err != nil {
+			return err
+		}
+		for _, dir := range inventory.Directories {
+			if err := writeMessage(out, message{Type: "directory", Root: dir}); err != nil {
+				return err
+			}
+		}
+		return sendScan(ctx, out, inventory.Result)
 	case "observe":
 		var obs scan.Observation
 		obs, err = scan.Observe(ctx, rule.Root, req.Path)
@@ -222,23 +252,24 @@ func serveTransfer(ctx context.Context, in io.ReadCloser, out io.WriteCloser, po
 			return sendControl(out, "observed", req.ID, nil, &obs)
 		}
 	case "fetch":
-		if req.Direction != Download || !req.validFile() {
+		if req.Direction != Download || !req.validFile() || req.mutation() {
 			break
 		}
 		if err = sendRootFile(ctx, out, rule.Root, req); err != nil {
 			return err
 		}
 		return sendControl(out, "verified", req.ID, nil, nil)
-	case "stage", "inspect", "discard", "cleanup":
-		if req.Direction != Upload || !req.validFile() {
+	case "stage", "inspect", "discard", "cleanup", "mutation-stage", "mutation-inspect", "mutation-discard", "mutation-cleanup":
+		step, mutation := strings.CutPrefix(control.Step, "mutation-")
+		if req.Direction != Upload || !req.validFile() || req.mutation() != mutation {
 			break
 		}
-		receiver := Receiver{Root: rule.Root, Ledger: rule.Ledger}
-		if control.Step == "stage" {
+		receiver := Receiver{Root: rule.Root, Ledger: rule.Ledger, Backup: rule.Backup}
+		if step == "stage" {
 			return receiver.accept(ctx, in, out, req)
 		}
 		var result RecoveryStatus
-		result, err = receiver.reconcile(ctx, req, control.Step)
+		result, err = receiver.reconcile(ctx, req, step)
 		if err == nil {
 			return sendControl(out, string(result), req.ID, nil, nil)
 		}

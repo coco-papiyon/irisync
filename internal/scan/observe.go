@@ -30,6 +30,17 @@ func Observe(ctx context.Context, root, path string) (Observation, error) {
 		return Observation{}, err
 	}
 	out := Observation{RootID: id, Precision: transferPrecision}
+	finish := func() (Observation, error) {
+		namedRoot, err := openRoot(absolute)
+		if err != nil {
+			return Observation{}, err
+		}
+		defer namedRoot.Close()
+		if !sameHandle(f, namedRoot) {
+			return Observation{}, errEntryChanged
+		}
+		return out, nil
+	}
 	parts := strings.Split(path, "/")
 	parent := f
 	for i, part := range parts {
@@ -43,7 +54,20 @@ func Observe(ctx context.Context, root, path string) (Observation, error) {
 		prefix := strings.Join(parts[:i+1], "/")
 		entry, err := openEntry(f, prefix)
 		if errors.Is(err, fs.ErrNotExist) {
-			return out, checkTargetName(parent, part, true)
+			if err := checkTargetName(parent, part, true); err != nil {
+				return Observation{}, err
+			}
+			if i > 0 {
+				reopened, err := openEntry(f, strings.Join(parts[:i], "/"))
+				if err != nil {
+					return Observation{}, err
+				}
+				defer reopened.Close()
+				if !sameHandle(parent, reopened) {
+					return Observation{}, errEntryChanged
+				}
+			}
+			return finish()
 		}
 		if err != nil {
 			return Observation{}, err
@@ -59,14 +83,14 @@ func Observe(ctx context.Context, root, path string) (Observation, error) {
 		if i != len(parts)-1 {
 			if !before.IsDir() {
 				out.Other = true
-				return out, nil
+				return finish()
 			}
 			parent = entry
 			continue
 		}
 		if !before.Mode().IsRegular() {
 			out.Other = true
-			return out, nil
+			return finish()
 		}
 		digest := sha256.New()
 		n, err := io.Copy(digest, contextReader{ctx: ctx, file: entry})
@@ -76,16 +100,8 @@ func Observe(ctx context.Context, root, path string) (Observation, error) {
 		if err := unchanged(entry, before, func() (*os.File, error) { return openEntry(f, path) }); err != nil {
 			return Observation{}, err
 		}
-		namedRoot, err := openRoot(absolute)
-		if err != nil {
-			return Observation{}, err
-		}
-		defer namedRoot.Close()
-		if !sameHandle(f, namedRoot) {
-			return Observation{}, errEntryChanged
-		}
 		out.File = &File{Path: path, Size: n, SHA256: [32]byte(digest.Sum(nil)), ModTime: before.ModTime().UTC()}
-		return out, nil
+		return finish()
 	}
 	return Observation{}, errEntryChanged
 }

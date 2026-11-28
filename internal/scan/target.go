@@ -36,7 +36,7 @@ func openTransferRoot(root, path string) (string, *os.File, error) {
 		return "", nil, err
 	}
 	for _, part := range strings.Split(path, "/") {
-		if IsTransferReservedName(part) {
+		if IsManagedName(part) {
 			return "", nil, errors.New("reserved transfer path")
 		}
 	}
@@ -230,10 +230,19 @@ func (t *Target) Identities() (string, string, error) {
 }
 
 func (t *Target) Create(name string) (*os.File, error) {
+	if err := t.Absent(); err != nil {
+		return nil, err
+	}
+	return t.CreateStaging(name)
+}
+
+// CreateStaging writes only a reserved temporary name. It is also used
+// while an existing destination is still in place.
+func (t *Target) CreateStaging(name string) (*os.File, error) {
 	if !validArtifact(name) {
 		return nil, ErrOwnership
 	}
-	if err := t.Absent(); err != nil {
+	if err := t.recheck(); err != nil {
 		return nil, err
 	}
 	if err := checkTargetName(t.parent, name, true); err != nil {
@@ -380,10 +389,14 @@ func (t *Target) VerifyPublished(ctx context.Context, proof, identity string, ex
 func ArtifactIdentity(f *os.File) (string, error) { return transferIdentity(f) }
 
 func (t *Target) Remove(name, identity string) error {
+	return t.removeFrom(t.parent, name, identity)
+}
+
+func (t *Target) removeFrom(dir *os.File, name, identity string) error {
 	if !validArtifact(name) {
 		return ErrOwnership
 	}
-	f, err := targetOpenArtifact(t.parent, name)
+	f, err := targetOpenArtifact(dir, name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -398,13 +411,13 @@ func (t *Target) Remove(name, identity string) error {
 	if identity == "" || id != identity {
 		return ErrOwnership
 	}
-	if err := targetRemove(t.parent, f, name); err != nil {
+	if err := targetRemove(dir, f, name); err != nil {
 		return err
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return t.flush(t.parent)
+	return t.flush(dir)
 }
 
 func (t *Target) ModTime(at time.Time) time.Time { return transferModTime(at.UTC()) }

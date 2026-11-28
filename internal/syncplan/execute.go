@@ -27,8 +27,10 @@ const (
 )
 
 type Executor struct {
-	Store       *state.Store
-	LocalLedger string // Trusted directory outside the configured roots.
+	Store                    *state.Store
+	LocalLedger              string // Trusted directory outside the configured roots.
+	LocalBackup              scan.BackupPolicy
+	localRootID, agentRootID string
 }
 
 var transferLocks [128]sync.Mutex
@@ -49,7 +51,24 @@ func (e Executor) Execute(ctx context.Context, pair config.Pair, d Decision, pri
 	if err != nil {
 		return "", err
 	}
-	if d.Action != Copy || planned.Action != Copy || d.Source != planned.Source || d.Target != planned.Target {
+	if d.Action != planned.Action || d.Source != planned.Source || d.Target != planned.Target || d.Reason != planned.Reason {
+		return TransferReobserve, nil
+	}
+	sourceSide, deleting := planned.Source, false
+	switch planned.Action {
+	case Copy:
+	case Delete:
+		deleting = true
+		sourceSide = opposite(planned.Target)
+	case Conflict:
+		switch planned.Reason {
+		case InitialDifference, BothUpdated, DeleteAndUpdate:
+			sourceSide = planned.Preferred
+			deleting = (sourceSide == Local && d.Local.Presence == Absent) || (sourceSide == Remote && d.Remote.Presence == Absent)
+		default:
+			return TransferExisting, nil
+		}
+	default:
 		return TransferReobserve, nil
 	}
 	if pair.MaxFileSize < 0 {
@@ -60,7 +79,7 @@ func (e Executor) Execute(ctx context.Context, pair config.Pair, d Decision, pri
 		return "", err
 	}
 	r := remote.TransferRequest{Pair: pair.ID, Root: pair.RemotePath, Path: d.Path, ID: hex.EncodeToString(nonce[:]), Direction: remote.Upload, Limit: pair.MaxFileSize}
-	if d.Source == Remote {
+	if sourceSide == Remote {
 		r.Direction = remote.Download
 	}
 	local, err := scan.Observe(ctx, pair.LocalPath, d.Path)
@@ -71,38 +90,57 @@ func (e Executor) Execute(ctx context.Context, pair config.Pair, d Decision, pri
 	if err != nil {
 		return TransferReobserve, err
 	}
+	if err := e.checkInventoryRoots(local, other); err != nil {
+		return TransferReobserve, err
+	}
 	if !matches(local, d.Local) || !matches(other, d.Remote) {
 		return TransferReobserve, nil
 	}
 	if err := e.baseline(ctx, pair.ID, d.Path, prior); err != nil {
 		return TransferReobserve, err
 	}
-	if planned.BackupTarget {
-		return TransferExisting, nil
-	}
 	src, dst := local, other
 	if r.Direction == remote.Download {
 		src, dst = other, local
 	}
-	if src.File == nil || dst.File != nil || dst.Other {
+	if dst.Other || src.Other || (!deleting && src.File == nil) || (deleting && (src.File != nil || dst.File == nil)) {
 		return TransferReobserve, nil
 	}
-	if r.Limit > 0 && src.File.Size > r.Limit {
+	if !deleting && r.Limit > 0 && src.File.Size > r.Limit {
 		return TransferSkippedSize, e.Store.SkipTransferSize(ctx, pair.ID, d.Path, queueID, attempt)
 	}
 	source := r
-	source.RootID, source.Expected = src.RootID, *src.File
-	r.RootID, r.Expected = dst.RootID, *src.File
-	r.Expected.ModTime = r.Expected.ModTime.UTC().Truncate(dst.Precision)
+	source.RootID = src.RootID
+	r.RootID, r.Previous, r.Delete = dst.RootID, dst.File, deleting
+	var expected state.File
+	var previous *state.File
+	if dst.File != nil {
+		old := stateFile(*dst.File)
+		previous = &old
+	}
+	if deleting {
+		expected = *previous
+		expected.Deleted = true
+	} else {
+		source.Expected = *src.File
+		r.Expected = *src.File
+		r.Expected.ModTime = r.Expected.ModTime.UTC().Truncate(dst.Precision)
+		expected = stateFile(r.Expected)
+	}
 	temp, proof := r.Names()
 	a := state.TransferAttempt{ID: r.ID, QueueID: queueID, Attempt: attempt, PairID: pair.ID, Path: r.Path, Details: state.TransferDetails{
 		RootIdentity: r.RootID, SourceRootIdentity: source.RootID, Direction: string(r.Direction), Source: stateFile(source.Expected),
-		Expected: stateFile(r.Expected), Baseline: prior, TemporaryName: temp, RecoveryName: proof, MaxFileSize: r.Limit,
+		Expected: expected, Destination: previous, Delete: deleting, Conflict: string(planned.Reason), Baseline: prior, TemporaryName: temp, RecoveryName: proof, MaxFileSize: r.Limit,
 	}}
 	if err := e.Store.BeginTransfer(ctx, a); err != nil {
 		return "", err
 	}
 	permit := func() error {
+		if r.Previous != nil {
+			if err := e.Store.RecordBackupReady(ctx, r.ID); err != nil {
+				return err
+			}
+		}
 		if err := verifySource(ctx, pair, source); err != nil {
 			return err
 		}
@@ -137,7 +175,7 @@ func (e Executor) copy(ctx context.Context, pair config.Pair, r, source remote.T
 		defer s.Close()
 		return s.Upload(ctx, r, source, pair.LocalPath, permit)
 	}
-	receiver := remote.Receiver{Root: pair.LocalPath, Ledger: e.LocalLedger}
+	receiver := remote.Receiver{Root: pair.LocalPath, Ledger: e.LocalLedger, Backup: e.LocalBackup}
 	staged, err := receiver.Stage(ctx, r, func(out io.Writer) error {
 		s, err := remote.OpenTransferSession(ctx, pair.SSH)
 		if err != nil {
@@ -158,6 +196,13 @@ func (e Executor) copy(ctx context.Context, pair config.Pair, r, source remote.T
 		return errors.Join(err, staged.Discard())
 	}
 	return err
+}
+
+func opposite(side Side) Side {
+	if side == Local {
+		return Remote
+	}
+	return Local
 }
 
 func stateFile(f scan.File) state.File {
@@ -212,7 +257,11 @@ func verifySource(ctx context.Context, pair config.Pair, source remote.TransferR
 	if err != nil {
 		return err
 	}
-	if got.RootID != source.RootID || !matches(got, Observation{Presence: RegularFile, File: source.Expected}) {
+	expected := Observation{Presence: RegularFile, File: source.Expected}
+	if source.Expected.Path == "" {
+		expected.Presence = Absent
+	}
+	if got.RootID != source.RootID || !matches(got, expected) {
 		return errors.New("transfer source changed before verification")
 	}
 	return nil
@@ -220,7 +269,7 @@ func verifySource(ctx context.Context, pair config.Pair, source remote.TransferR
 
 func (e Executor) reconcile(ctx context.Context, pair config.Pair, r remote.TransferRequest, step string) (remote.RecoveryStatus, error) {
 	if r.Direction == remote.Download {
-		return (remote.Receiver{Root: pair.LocalPath, Ledger: e.LocalLedger}).Reconcile(ctx, r, step)
+		return (remote.Receiver{Root: pair.LocalPath, Ledger: e.LocalLedger, Backup: e.LocalBackup}).Reconcile(ctx, r, step)
 	}
 	s, err := remote.OpenTransferSession(ctx, pair.SSH)
 	if err != nil {
@@ -274,6 +323,14 @@ func (e Executor) recover(ctx context.Context, pair config.Pair, id string) (Tra
 	}
 	r := remote.TransferRequest{Pair: pair.ID, Root: pair.RemotePath, Path: a.Path, ID: id, Direction: remote.Direction(a.Details.Direction),
 		RootID: a.Details.RootIdentity, Expected: scanFile(a.Path, a.Details.Expected), Limit: a.Details.MaxFileSize}
+	if a.Details.Destination != nil {
+		previous := scanFile(a.Path, *a.Details.Destination)
+		r.Previous = &previous
+	}
+	if a.Details.Delete {
+		r.Delete = true
+		r.Expected = scan.File{}
+	}
 	if a.Phase == "confirmed" {
 		return TransferApplied, e.cleanup(ctx, pair, r)
 	}
@@ -302,7 +359,12 @@ func (e Executor) recover(ctx context.Context, pair config.Pair, id string) (Tra
 			return TransferVerify, errors.New("no publication authority was recorded")
 		}
 		source := r
+		source.Previous = nil
+		source.Delete = false
 		source.RootID, source.Expected = a.Details.SourceRootIdentity, scanFile(a.Path, a.Details.Source)
+		if a.Details.Delete {
+			source.Expected = scan.File{}
+		}
 		if err := verifySource(ctx, pair, source); err != nil {
 			return TransferVerify, err
 		}
