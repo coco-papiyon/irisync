@@ -102,7 +102,16 @@ func (r Receiver) Stage(ctx context.Context, req TransferRequest, receive func(i
 	if obs.RootID != req.RootID {
 		return nil, scan.ErrOwnership
 	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
 	if obs.File != nil || obs.Other {
+		// No parent or artifact has been opened for writing. Preserve the
+		// rejection so the controller can reobserve even after disconnection.
+		if err := db.BeginReceiver(ctx, state.ReceiverRecord{Request: raw, RootID: obs.RootID, Rejected: true}); err != nil {
+			return nil, err
+		}
 		return nil, scan.ErrTargetExists
 	}
 	t, err = scan.OpenTarget(r.Root, req.Path, true)
@@ -115,10 +124,6 @@ func (r Receiver) Stage(ctx context.Context, req TransferRequest, receive func(i
 	}
 	if rootID != req.RootID {
 		return nil, scan.ErrOwnership
-	}
-	raw, err := json.Marshal(req)
-	if err != nil {
-		return nil, err
 	}
 	e = state.ReceiverRecord{Request: raw, RootID: rootID, ParentID: parentID}
 	if err = db.BeginReceiver(ctx, e); err != nil {
@@ -157,19 +162,35 @@ func (r Receiver) Stage(ctx context.Context, req TransferRequest, receive func(i
 }
 
 func (s *Staged) Discard() error {
-	temp, proof := s.request.Names()
-	_ = s.file.Close()
-	s.file = nil
-	if err := errors.Join(s.target.Remove(temp, s.evidence.Identity), s.target.Remove(proof, s.evidence.Identity)); err != nil {
-		return err
+	if s.evidence.Published {
+		return ErrResultUnknown
 	}
-	s.evidence.Rejected = true
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return s.db.SaveReceiver(ctx, s.evidence)
+	return s.discard(ctx)
+}
+
+func (s *Staged) discard(ctx context.Context) error {
+	// Persist the definitive no-publication result before dropping the
+	// proof. A crash during cleanup must leave a retryable rejection.
+	rejected := s.evidence
+	rejected.Rejected = true
+	if err := s.db.SaveReceiver(ctx, rejected); err != nil {
+		return err
+	}
+	s.evidence = rejected
+	temp, proof := s.request.Names()
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
+	return errors.Join(s.target.Remove(temp, s.evidence.Identity), s.target.Remove(proof, s.evidence.Identity))
 }
 
 func (s *Staged) Publish(ctx context.Context) error {
+	if s.evidence.Rejected || s.evidence.Published || s.file == nil {
+		return ErrProtocol
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -263,6 +284,16 @@ func (r Receiver) reconcile(ctx context.Context, req TransferRequest, step strin
 	if !bytes.Equal(raw, e.Request) {
 		return "", scan.ErrOwnership
 	}
+	if e.Rejected && e.ParentID == "" && step != "cleanup" {
+		obs, err := scan.Observe(ctx, r.Root, req.Path)
+		if err != nil {
+			return "", err
+		}
+		if obs.RootID != e.RootID {
+			return "", scan.ErrOwnership
+		}
+		return Rejected, nil
+	}
 	t, err := scan.OpenTarget(r.Root, req.Path, false)
 	if err != nil {
 		return "", err
@@ -284,8 +315,10 @@ func (r Receiver) reconcile(ctx context.Context, req TransferRequest, step strin
 		return Cleaned, errors.Join(t.Remove(temp, e.Identity), t.Remove(proof, e.Identity))
 	}
 	if e.Rejected {
-		if err := errors.Join(t.Remove(temp, e.Identity), t.Remove(proof, e.Identity)); err != nil {
-			return "", err
+		if step == "discard" {
+			if err := errors.Join(t.Remove(temp, e.Identity), t.Remove(proof, e.Identity)); err != nil {
+				return "", err
+			}
 		}
 		return Rejected, nil
 	}

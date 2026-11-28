@@ -154,6 +154,17 @@ func TestReceiverPreservesLateDestination(t *testing.T) {
 	if err := staged.Publish(ctx); !errors.Is(err, scan.ErrTargetExists) {
 		t.Fatalf("publish: %v", err)
 	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := staged.discard(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("discard with unavailable ledger: %v", err)
+	}
+	temp, proof := r.Names()
+	for _, name := range []string{temp, proof} {
+		if _, err := os.Stat(filepath.Join(root, name)); err != nil {
+			t.Fatalf("artifact removed before rejection was saved: %v", err)
+		}
+	}
 	if err := staged.Discard(); err != nil {
 		t.Fatal(err)
 	}
@@ -164,5 +175,15 @@ func TestReceiverPreservesLateDestination(t *testing.T) {
 	data, err := os.ReadFile(path)
 	if err != nil || string(data) != "other process" {
 		t.Fatalf("competing file: %q %v", data, err)
+	}
+	r.ID = strings.Repeat("e", 32)
+	if _, err := rx.Stage(ctx, r, func(io.Writer) error {
+		t.Fatal("received data for an existing destination")
+		return nil
+	}); !errors.Is(err, scan.ErrTargetExists) {
+		t.Fatalf("early destination collision: %v", err)
+	}
+	if got, err := rx.Reconcile(ctx, r, "inspect"); err != nil || got != Rejected {
+		t.Fatalf("early collision recovery: %s %v", got, err)
 	}
 }

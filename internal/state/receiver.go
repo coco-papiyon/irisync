@@ -24,7 +24,7 @@ func (s *Store) Receiver(ctx context.Context) (ReceiverRecord, bool, error) {
 }
 
 func (s *Store) BeginReceiver(ctx context.Context, r ReceiverRecord) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO transfer_receiver(id,request,root_id,parent_id) VALUES(1,?,?,?)`, r.Request, r.RootID, r.ParentID)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO transfer_receiver(id,request,root_id,parent_id,rejected) VALUES(1,?,?,?,?)`, r.Request, r.RootID, r.ParentID, r.Rejected)
 	return err
 }
 
