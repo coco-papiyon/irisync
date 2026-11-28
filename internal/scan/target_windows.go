@@ -123,6 +123,9 @@ func transferOpen(parent *os.File, name string, access, disposition, options, sh
 }
 
 func transferWindowsError(err error) error {
+	if errors.Is(err, windows.STATUS_REPARSE_POINT_ENCOUNTERED) {
+		return errExcluded
+	}
 	if errors.Is(err, windows.STATUS_OBJECT_NAME_COLLISION) {
 		return ErrTargetExists
 	}

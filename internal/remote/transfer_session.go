@@ -37,6 +37,10 @@ func OpenTransferSession(ctx context.Context, connection config.SSH) (*TransferS
 }
 
 func openTransferCommand(ctx context.Context, executable string, args ...string) (*TransferSession, error) {
+	return openAgentCommand(ctx, transferFeature, executable, args...)
+}
+
+func openAgentCommand(ctx context.Context, feature, executable string, args ...string) (*TransferSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(sessionCtx, executable, args...)
 	in, err := cmd.StdinPipe()
@@ -63,7 +67,7 @@ func openTransferCommand(ctx context.Context, executable string, args ...string)
 	s.stopClosing = context.AfterFunc(sessionCtx, func() { _ = in.Close(); _ = out.Close() })
 	err = phase(sessionCtx, cancel, negotiationTimeout, func() error {
 		request := hello()
-		request.Features = append(request.Features, transferFeature)
+		request.Features = append(request.Features, feature)
 		if err := writeMessage(in, request); err != nil {
 			return ErrConnection
 		}
@@ -83,14 +87,17 @@ func openTransferCommand(ctx context.Context, executable string, args ...string)
 		if !compatible(reply) {
 			return ErrIncompatible
 		}
-		if !slices.Contains(reply.Features, transferFeature) {
+		if !slices.Contains(reply.Features, feature) {
+			if feature == watchFeature {
+				return ErrWatchUnavailable
+			}
 			return ErrTransferUnavailable
 		}
 		return nil
 	})
 	if err != nil {
 		_ = s.Close()
-		return nil, fmt.Errorf("negotiate transfer: %w", err)
+		return nil, fmt.Errorf("negotiate with agent: %w", err)
 	}
 	return s, nil
 }

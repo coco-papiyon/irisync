@@ -15,7 +15,11 @@ import (
 )
 
 func runSyncOnce(args []string, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("sync-once", flag.ContinueOnError)
+	return runSync("sync-once", args, stdout, stderr)
+}
+
+func runSync(mode string, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	configPath := flags.String("config", "", "pair configuration path")
 	pairID := flags.String("pair", "", "pair ID")
@@ -23,7 +27,10 @@ func runSyncOnce(args []string, stdout, stderr io.Writer) int {
 	ledger := flags.String("ledger", "", "trusted local transfer ledger directory")
 	backup := flags.String("backup-token", "", "expected local backup identity marker")
 	cooperative := flags.Bool("cooperative-writers", false, "require writer.lock coordination on Linux")
-	recoverID := flags.String("recover", "", "reconcile a specific interrupted transfer")
+	var recoverID string
+	if mode == "sync-once" {
+		flags.StringVar(&recoverID, "recover", "", "reconcile a specific interrupted transfer")
+	}
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -31,7 +38,7 @@ func runSyncOnce(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if flags.NArg() != 0 || *configPath == "" || *pairID == "" || *ledger == "" {
-		fmt.Fprintln(stderr, "sync-once requires --config, --pair and --ledger")
+		fmt.Fprintf(stderr, "%s requires --config, --pair and --ledger\n", mode)
 		return 2
 	}
 	cfg, err := config.Load(*configPath)
@@ -72,8 +79,18 @@ func runSyncOnce(args []string, stdout, stderr io.Writer) int {
 	defer store.Close()
 	engine := syncplan.Executor{Store: store, LocalLedger: *ledger,
 		LocalBackup: scan.BackupPolicy{Token: *backup, Cooperative: *cooperative}}
-	if *recoverID != "" {
-		outcome, err := engine.Recover(ctx, pair, *recoverID)
+	if mode == "sync-watch" {
+		err := engine.RunWatch(ctx, pair, cfg.Sync, func(result syncplan.RunResult) {
+			fmt.Fprintf(stdout, "applied=%d unresolved=%d\n", result.Applied, result.Unresolved)
+		})
+		if err != nil {
+			fmt.Fprintln(stderr, withoutPath(err))
+			return 1
+		}
+		return 0
+	}
+	if recoverID != "" {
+		outcome, err := engine.Recover(ctx, pair, recoverID)
 		fmt.Fprintln(stdout, outcome)
 		if err != nil {
 			fmt.Fprintln(stderr, withoutPath(err))

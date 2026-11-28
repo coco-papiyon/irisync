@@ -44,6 +44,13 @@ func lockPath(pair, path string) func() {
 }
 
 func (e Executor) Execute(ctx context.Context, pair config.Pair, d Decision, prior *state.File, queueID, attempt int64) (TransferOutcome, error) {
+	filter, err := scan.NewFilter(pair.Exclude)
+	if err != nil {
+		return "", err
+	}
+	if filter.Excludes(d.Path) {
+		return TransferReobserve, nil
+	}
 	defer lockPath(pair.ID, d.Path)()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()

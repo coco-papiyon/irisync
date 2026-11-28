@@ -40,4 +40,14 @@ controller sync-once --config settings.yaml --pair documents --ledger /var/lib/i
 
 退避は試行ごとの `.sync-conflicts/.irisync-transfer-<試行 ID>.backup` に格納し、自動では削除しない。退避先の容量やアクセス権に問題がある場合は既存内容を保持する。`recover=<試行 ID>` が表示された場合は同じ設定・ペア・台帳を使い、`--recover <試行 ID>` を追加して結果を照合する。
 
-`sync-once` は設定に除外 glob が含まれる場合に停止する。除外 glob を使う自動同期は A05 の範囲とする。
+## 単一ペアの継続監視
+
+`sync-watch` は `sync-once` と同じペア・台帳・退避設定で起動する。両側で監視を開始し、初回走査後は変更のあったパスを再観測する。SSH 先のエージェントも監視に対応した版を使う。
+
+```text
+controller sync-watch --config settings.yaml --pair documents --ledger /var/lib/irisync/local-transfers
+```
+
+既定では、あるファイルの初回変更から60秒以上経過し、かつ最後の変更から5秒間更新がないと処理を開始する。更新が継続しても初回変更から120秒で処理を開始する。監視が途切れたり通知があふれたりした場合は停止して再走査が必要であることを表示する。停止後は監視を起動し直すと初回走査が行われる。
+
+`sync-once` と `sync-watch` はペアの `exclude` を共通に使う。パターンはルートからの相対パスに対し、大文字・小文字を区別して照合する。`*.tmp` はルート直下、`**/*.tmp` はすべての階層が対象。除外ディレクトリの子も除外され、既存の基準を削除扱いにしない。内部退避・転送用の名前、シンボリックリンク、ジャンクションは常に同期対象外となる。
