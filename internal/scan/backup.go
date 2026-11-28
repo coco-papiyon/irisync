@@ -71,6 +71,9 @@ func (t *Target) OpenBackup(policy BackupPolicy, mutating bool) (_ *BackupArea, 
 		return nil, ErrBackupPolicy
 	}
 	if mutating {
+		if err := preflightDirectorySync(dir); err != nil {
+			return nil, err
+		}
 		area.lock, err = lockBackupWriters(dir, policy.Cooperative)
 		if err != nil {
 			return nil, err
