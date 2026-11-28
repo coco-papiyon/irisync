@@ -28,13 +28,14 @@ var (
 )
 
 type message struct {
-	Type     string     `json:"type"`
-	Version  int        `json:"version,omitempty"`
-	Features []string   `json:"features,omitempty"`
-	Root     string     `json:"root,omitempty"`
-	File     *scanFile  `json:"file,omitempty"`
-	Issue    *scanIssue `json:"issue,omitempty"`
-	Code     string     `json:"code,omitempty"`
+	Type     string           `json:"type"`
+	Version  int              `json:"version,omitempty"`
+	Features []string         `json:"features,omitempty"`
+	Root     string           `json:"root,omitempty"`
+	File     *scanFile        `json:"file,omitempty"`
+	Issue    *scanIssue       `json:"issue,omitempty"`
+	Code     string           `json:"code,omitempty"`
+	Transfer *transferControl `json:"transfer,omitempty"`
 }
 
 type scanFile struct {
@@ -61,6 +62,13 @@ func compatible(m message) bool {
 
 func (m message) validShape() bool {
 	negotiation := m.Version != 0 || len(m.Features) != 0
+	if m.Type == "transfer" {
+		return !negotiation && m.Root == "" && m.File == nil && m.Issue == nil && m.Code == "" &&
+			m.Transfer != nil && m.Transfer.Step != "" && m.Transfer.ID != ""
+	}
+	if m.Transfer != nil {
+		return false
+	}
 	switch m.Type {
 	case "hello":
 		return m.Root == "" && m.File == nil && m.Issue == nil && m.Code == ""

@@ -75,6 +75,9 @@ func (s *Store) Claim(ctx context.Context, id int64, now time.Time) (int64, erro
 			AND NOT EXISTS (SELECT 1 FROM sync_queue AS earlier
 				WHERE earlier.pair_id = sync_queue.pair_id AND earlier.relative_path = sync_queue.relative_path
 					AND earlier.id < sync_queue.id)
+			AND NOT EXISTS (SELECT 1 FROM transfer_attempts AS transfer
+				WHERE transfer.pair_id = sync_queue.pair_id AND transfer.relative_path = sync_queue.relative_path
+					AND transfer.phase != 'confirmed')
 		RETURNING attempts`, id, timestamp(now)).Scan(&attempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, errors.New("queue item is not ready")

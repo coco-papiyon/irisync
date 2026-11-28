@@ -31,6 +31,7 @@ const (
 	Unreadable    IssueKind = "unreadable"
 	Changed       IssueKind = "changed"
 	Unscanned     IssueKind = "unscanned"
+	ReservedName  IssueKind = "reserved_name"
 )
 
 // Issue also covers descendants of Path. An empty Path denotes the whole root.
@@ -150,6 +151,13 @@ func (s *scanner) walk(directory *os.File, relative string, openCurrent func() (
 		}
 		if err := ValidateRelativePath(name); err != nil {
 			s.record(child, InvalidName, err)
+			continue
+		}
+		// Ownership has not been established by a receiver ledger at scan
+		// time. Preserve and report every reserved entry rather than treating
+		// one as ordinary user data or silently discarding it.
+		if IsTransferReservedName(name) {
+			s.record(child, ReservedName, nil)
 			continue
 		}
 		if collisions[name] {

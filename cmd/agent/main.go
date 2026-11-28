@@ -18,7 +18,7 @@ func main() {
 func run(args []string, stderr io.Writer) int {
 	flags := flag.NewFlagSet("agent", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	stdio := flags.Bool("stdio", false, "serve the remote scan protocol on standard input and output")
+	stdio := flags.Bool("stdio", false, "serve the remote protocol on standard input and output")
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -30,9 +30,14 @@ func run(args []string, stderr io.Writer) int {
 		return 2
 	}
 	if *stdio {
+		policy, err := remote.LoadTransferPolicy(os.Getenv("IRISYNC_AGENT_TRANSFER_CONFIG"))
+		if err != nil {
+			fmt.Fprintln(stderr, "agent: invalid transfer configuration")
+			return 1
+		}
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer cancel()
-		if err := remote.Serve(ctx, os.Stdin, os.Stdout, stderr); err != nil {
+		if err := remote.ServeWithTransferPolicy(ctx, os.Stdin, os.Stdout, stderr, policy); err != nil {
 			fmt.Fprintln(stderr, "agent: stdio session failed")
 			return 1
 		}

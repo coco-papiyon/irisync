@@ -24,6 +24,12 @@ func ValidateRelativePath(relative string) error {
 
 var errExcluded = errors.New("symbolic link, reparse point, mount boundary or special file")
 
+// IsTransferReservedName identifies names reserved for temporary transfer and
+// recovery entries. Match case-insensitively for the Windows namespace.
+func IsTransferReservedName(name string) bool {
+	return strings.HasPrefix(strings.ToLower(name), ".irisync-transfer-")
+}
+
 func openEntry(root *os.File, relative string) (*os.File, error) {
 	if err := ValidateRelativePath(relative); err != nil {
 		return nil, err
