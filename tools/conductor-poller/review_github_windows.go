@@ -177,25 +177,45 @@ func (g githubProject) publishReview(ctx context.Context, pr pullDetails, verdic
 	marker := "<!-- irisync-review:" + pr.Head.SHA + ":" + pr.Base.SHA + " -->"
 	body := "独立したCodexレビューで修正が必要な指摘はありませんでした。"
 	if !verdict.Approved {
-		text := strings.ReplaceAll(strings.TrimSpace(boundedReviewText(verdict.Feedback)), "@", "＠")
-		body = "独立したCodexレビューで修正が必要な指摘がありました。\n\n    " + strings.ReplaceAll(text, "\n", "\n    ")
+		body = "独立したCodexレビューで修正が必要な指摘がありました。"
 	}
-	payload := map[string]string{
-		"body": marker + "\n" + body + "\n\n対象コミット " + pr.Head.SHA,
+	text := strings.ReplaceAll(strings.TrimSpace(verdict.Feedback), "@", "＠")
+	if text != "" {
+		body = text + "\n\n" + body
 	}
+	parts := splitCommentText(body)
 	comments, err := g.comments(ctx, pr.Number)
 	if err != nil {
 		return err
 	}
-	for _, comment := range comments {
-		if strings.EqualFold(comment.User.Login, g.cfg.GitHubLogin) && strings.HasPrefix(comment.Body, marker+"\n") {
-			if comment.Body == payload["body"] {
-				return nil
+	for i, part := range parts {
+		partMarker := marker
+		if i > 0 {
+			partMarker = fmt.Sprintf("<!-- irisync-review:%s:%s:part-%d -->", pr.Head.SHA, pr.Base.SHA, i+1)
+		}
+		payload := map[string]string{"body": partMarker + "\n" + part}
+		if i == len(parts)-1 {
+			payload["body"] += "\n\n対象コミット " + pr.Head.SHA
+		}
+		found := false
+		for _, comment := range comments {
+			if strings.EqualFold(comment.User.Login, g.cfg.GitHubLogin) && strings.HasPrefix(comment.Body, partMarker+"\n") {
+				found = true
+				if comment.Body != payload["body"] {
+					if err := g.mutate(ctx, "PATCH", fmt.Sprintf("repos/%s/issues/comments/%d", g.cfg.Repository, comment.ID), payload); err != nil {
+						return err
+					}
+				}
+				break
 			}
-			return g.mutate(ctx, "PATCH", fmt.Sprintf("repos/%s/issues/comments/%d", g.cfg.Repository, comment.ID), payload)
+		}
+		if !found {
+			if err := g.mutate(ctx, "POST", fmt.Sprintf("repos/%s/issues/%d/comments", g.cfg.Repository, pr.Number), payload); err != nil {
+				return err
+			}
 		}
 	}
-	return g.mutate(ctx, "POST", fmt.Sprintf("repos/%s/issues/%d/comments", g.cfg.Repository, pr.Number), payload)
+	return nil
 }
 
 func boundedReviewText(input string) string {

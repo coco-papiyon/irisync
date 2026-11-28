@@ -209,7 +209,7 @@ func (p *poller) independentReview(ctx context.Context, item projectIssue, pr pu
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(pr_number, head_sha, base_sha) DO UPDATE SET
 			approved = excluded.approved, feedback = excluded.feedback, policy_version = excluded.policy_version`,
-		pr.Number, pr.Head.SHA, pr.Base.SHA, verdict.Approved, boundedReviewText(verdict.Feedback), reviewPolicyVersion)
+		pr.Number, pr.Head.SHA, pr.Base.SHA, verdict.Approved, verdict.Feedback, reviewPolicyVersion)
 	return verdict, err
 }
 

@@ -115,7 +115,7 @@ func (p *poller) advanceDesign(ctx context.Context, item projectIssue) error {
 	if err != nil {
 		return err
 	}
-	if _, err := p.reviewRequest(ctx, item, p.requestBody(path, ref.Head, version), ref.Head); err != nil {
+	if _, err := p.reviewRequest(ctx, item, p.requestBody(path, ref.Head, version), ref.Head, ref.Markdown); err != nil {
 		return err
 	}
 	return p.github.setDesignStatus(ctx, item, "Design Review")
@@ -220,6 +220,9 @@ func (p *poller) generateDesign(ctx context.Context, item projectIssue, attempt 
 		return err
 	}
 	markdown := strings.TrimSpace(strings.ReplaceAll(result.Markdown, "\r\n", "\n")) + "\n"
+	if err := p.saveDesignSummary(ctx, item.ID, markdown, result.Summary); err != nil {
+		return err
+	}
 	_, err = p.db.db.ExecContext(ctx, "UPDATE designs SET generated_markdown = ?, usage_json = ? WHERE issue_id = ?", markdown, string(usage), item.ID)
 	return err
 }
@@ -254,7 +257,7 @@ func (p *poller) reviewDesign(ctx context.Context, item projectIssue, branch, pa
 		return err
 	}
 	request := p.requestBody(path, ref.Head, version)
-	comments, err := p.reviewRequest(ctx, item, request, ref.Head)
+	comments, err := p.reviewRequest(ctx, item, request, ref.Head, ref.Markdown)
 	if err != nil {
 		return err
 	}
@@ -283,12 +286,15 @@ func (p *poller) saveApproval(ctx context.Context, issueID, sha string, comment 
 }
 
 const designApprovalCommand = "/approve-design"
+const designApprovalNoteSeparator = "\n\n<!-- irisync-design-approval-note -->\n\n"
 
 func (p *poller) requestBody(path, sha string, version int) string {
 	return fmt.Sprintf("第%d版の設計承認をお願いします。\n\n[設計書](https://github.com/%s/blob/%s/%s)\n\n承認する場合、Issueに次の1行をコメントしてください。\n\n%s", version, p.cfg.Repository, sha, path, designApprovalCommand)
 }
 
-func (p *poller) reviewRequest(ctx context.Context, item projectIssue, body, sha string) ([]designComment, error) {
+const designRequestSeparator = "\n\n<!-- irisync-design-approval-request -->\n\n"
+
+func (p *poller) reviewRequest(ctx context.Context, item projectIssue, body, sha, markdown string) ([]designComment, error) {
 	comments, err := p.github.comments(ctx, item.Number)
 	if err != nil {
 		return nil, err
@@ -298,14 +304,35 @@ func (p *poller) reviewRequest(ctx context.Context, item projectIssue, body, sha
 			return comments, nil
 		}
 	}
-	err = p.github.mutate(ctx, "POST", fmt.Sprintf("repos/%s/issues/%d/comments", p.cfg.Repository, item.Number), map[string]string{"body": body})
+	summary, err := p.loadDesignSummary(ctx, item.ID, markdown)
+	if err != nil {
+		return comments, err
+	}
+	payload := map[string]string{"body": designSummaryComment(summary, body, sha)}
+	err = p.github.mutate(ctx, "POST", fmt.Sprintf("repos/%s/issues/%d/comments", p.cfg.Repository, item.Number), payload)
 	return comments, err
+}
+
+func splitCommentText(markdown string) []string {
+	const limit = 48000
+	var chunks []string
+	for len(markdown) > limit {
+		end := limit
+		for !utf8.RuneStart(markdown[end]) {
+			end--
+		}
+		chunks = append(chunks, markdown[:end])
+		markdown = markdown[end:]
+	}
+	chunks = append(chunks, markdown)
+	return chunks
 }
 
 func matchesDesignRequest(comment designComment, cfg config, request, sha string) bool {
 	// Preserve requests posted before the SHA was removed from the command.
 	return strings.EqualFold(comment.User.Login, cfg.GitHubLogin) &&
-		(comment.Body == request || comment.Body == request+" "+sha)
+		(comment.Body == request || comment.Body == request+" "+sha ||
+			(strings.HasPrefix(comment.Body, "<!-- irisync-design:"+sha+":") && strings.HasSuffix(comment.Body, designRequestSeparator+request)))
 }
 
 func findApproval(comments []designComment, cfg config, request, sha string) designComment {
@@ -323,7 +350,7 @@ func findApproval(comments []designComment, cfg config, request, sha string) des
 		return result
 	}
 	for _, c := range comments {
-		body := strings.TrimSpace(c.Body)
+		body := approvalCommandLine(c.Body)
 		if c.ID > requestComment.ID && c.ID > result.ID && c.CreatedAt.Equal(c.UpdatedAt) &&
 			registeredApprover(cfg, c.User) && !c.User.sameAccount(requestComment.User) &&
 			(body == designApprovalCommand || body == designApprovalCommand+" "+sha) {
@@ -331,6 +358,15 @@ func findApproval(comments []designComment, cfg config, request, sha string) des
 		}
 	}
 	return result
+}
+
+func approvalCommandLine(body string) string {
+	body = strings.TrimSpace(body)
+	command, note, found := strings.Cut(body, designApprovalNoteSeparator)
+	if found && strings.TrimSpace(note) != "" && strings.HasPrefix(command, designApprovalCommand+" ") {
+		return command
+	}
+	return body
 }
 
 func validCommitSHA(sha string) bool {

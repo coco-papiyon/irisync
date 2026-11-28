@@ -139,6 +139,23 @@
       </table></div>
     </div>
   </dialog>
+  <dialog id="approval-dialog" class="detail-dialog" aria-labelledby="approval-title">
+    <form id="approval-form">
+      <header class="dialog-header">
+        <h2 id="approval-title">承認を投稿</h2>
+      </header>
+      <div class="approval-editor">
+        <p id="approval-summary"></p>
+        <label for="approval-comment">コメント（任意）</label>
+        <textarea id="approval-comment" rows="5" maxlength="2000"></textarea>
+        <p id="approval-error" class="message" role="status" hidden></p>
+        <div class="filters">
+          <button id="approval-submit" class="primary-action" type="submit">承認を投稿</button>
+          <button id="approval-cancel" class="refresh" type="button">キャンセル</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
   <dialog id="feedback-dialog" class="detail-dialog" aria-labelledby="feedback-title">
     <header class="dialog-header">
       <h2 id="feedback-title">AI レビュー結果</h2>

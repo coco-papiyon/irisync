@@ -254,22 +254,38 @@ async function retryImplementation() {
   }
 }
 
-function commentBody(text) {
-  const body = node("p", undefined, "comment-body");
-  let from = 0;
-  for (const match of text.matchAll(/\[([^\]\r\n]+)\]\((https:\/\/[^\s)]+)\)/g)) {
-    const target = safeWebURL(match[2]);
-    if (!target) continue;
-    body.append(text.slice(from, match.index), link(match[1], target));
-    from = match.index + match[0].length;
+function commentBody(entry) {
+  if (!entry.BodyHTML) return node("div", entry.Body, "comment-body comment-plain");
+  const body = node("div", undefined, "comment-body");
+  const template = document.createElement("template");
+  template.innerHTML = entry.BodyHTML;
+  for (const image of template.content.querySelectorAll("img")) {
+    image.replaceWith(document.createTextNode(image.alt));
   }
-  body.append(text.slice(from));
+  for (const anchor of template.content.querySelectorAll("a")) {
+    const href = anchor.getAttribute("href");
+    const target = href && safeWebURL(href, safeWebURL(entry.URL));
+    if (!target) {
+      anchor.replaceWith(...anchor.childNodes);
+      continue;
+    }
+    anchor.href = target;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+  }
+  for (const table of template.content.querySelectorAll("table")) {
+    const scroll = node("div", undefined, "comment-table");
+    scroll.tabIndex = 0;
+    table.replaceWith(scroll);
+    scroll.append(table);
+  }
+  body.append(template.content);
   return body;
 }
 
-function safeWebURL(value) {
+function safeWebURL(value, base) {
   try {
-    const url = new URL(value);
+    const url = new URL(value, base);
     if (url.protocol === "https:" && url.username === "" && url.password === "") return url.href;
   } catch {
     return undefined;
@@ -285,7 +301,7 @@ function renderDiscussion(data) {
     metadata.append(target ? link(timeText(entry.At), target) : node("span", timeText(entry.At)));
     if (entry.State) metadata.append(badge(entry.State));
     comment.append(metadata);
-    if (entry.Body) comment.append(commentBody(entry.Body));
+    if (entry.Body) comment.append(commentBody(entry));
     return comment;
   });
   byId("item-comments").replaceChildren(...comments);
@@ -330,37 +346,50 @@ async function loadDiscussion() {
   }
 }
 
-async function submitApproval() {
+let approvalDraft;
+
+function openApproval() {
   if (!selectedItem || !approval?.Revision || approval.Reason || sendingApproval) return;
   const target = selectedItem;
   const { kind, number } = target;
   const { Revision: revision, Author: author } = approval;
   const label = kind === "issue" ? "Issue #" + number + " の設計" : "PR #" + number;
-  if (!window.confirm(label + " (" + revision.slice(0, 12) + ") を " + author + " として承認しますか？")) return;
+  approvalDraft = { target, kind, number, revision, author };
+  byId("approval-summary").textContent = label + " (" + revision.slice(0, 12) + ") を " + author + " として承認します。";
+  byId("approval-form").reset();
+  message("approval-error", "");
+  byId("approval-dialog").showModal();
+  byId("approval-comment").focus();
+}
+
+async function submitApproval(event) {
+  event.preventDefault();
+  if (!approvalDraft || sendingApproval) return;
+  const { target, kind, number, revision, author } = approvalDraft;
+  const comment = byId("approval-comment").value;
   sendingApproval = true;
-  byId("item-approve").disabled = true;
-  byId("item-refresh").disabled = true;
-  message("item-approval-note", "GitHub に承認を投稿しています…");
-  let result;
+  for (const id of ["approval-submit", "approval-cancel", "approval-comment"]) byId(id).disabled = true;
+  message("approval-error", "GitHub に承認を投稿しています…");
   try {
     const response = await fetch("/api/approve", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind, number, revision, author })
+      body: JSON.stringify({ kind, number, revision, author, comment })
     });
     if (!response.ok) {
       const data = await response.json();
       throw new Error(data.Message || "承認の投稿に失敗しました。");
     }
-    result = "GitHub に承認を投稿しました。";
+    byId("approval-dialog").close();
   } catch (error) {
-    result = error.message;
+    message("approval-error", error.message);
+    return;
   } finally {
     sendingApproval = false;
-    byId("item-approve").disabled = false;
+    for (const id of ["approval-submit", "approval-cancel", "approval-comment"]) byId(id).disabled = false;
   }
   if (selectedItem === target && byId("item-dialog").open) {
     await loadDiscussion();
-    if (selectedItem === target) message("item-approval-note", result);
+    if (selectedItem === target) message("item-approval-note", "GitHub に承認を投稿しました。");
   }
 }
 
@@ -535,7 +564,12 @@ byId("search").addEventListener("input", renderIssues);
 byId("status-filter").addEventListener("change", renderIssues);
 byId("item-close").addEventListener("click", () => byId("item-dialog").close());
 byId("item-refresh").addEventListener("click", loadDiscussion);
-byId("item-approve").addEventListener("click", submitApproval);
+byId("item-approve").addEventListener("click", openApproval);
+byId("approval-form").addEventListener("submit", submitApproval);
+byId("approval-cancel").addEventListener("click", () => byId("approval-dialog").close());
+byId("approval-dialog").addEventListener("cancel", (event) => {
+  if (sendingApproval) event.preventDefault();
+});
 byId("item-retry").addEventListener("click", retryImplementation);
 byId("item-dialog").addEventListener("close", () => {
   selectedItem = undefined;

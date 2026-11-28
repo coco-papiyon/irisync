@@ -80,8 +80,7 @@ func (p *poller) fixReview(ctx context.Context, item projectIssue, pr pullDetail
 		job.Feedback += "\n" + implementationStepFeedback(previous) + "\n" + readPreviousReview(previous) +
 			"\n" + previousValidationFailure(workDir, fix.attempts)
 		job.resumeLimitedReview(previous)
-		job.IssueRequirements, err = p.github.reviewIssueRequirements(ctx, item)
-		if err != nil {
+		if err := p.github.loadImplementationIssue(ctx, item, &job); err != nil {
 			return err
 		}
 		dir := filepath.Join(workDir, fmt.Sprintf("attempt-%d", fix.attempts+1))

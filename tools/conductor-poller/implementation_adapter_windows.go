@@ -9,19 +9,26 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
-const implementationPatchSchema = `{"type":"object","properties":{"status":{"enum":["changed","already_satisfied","blocked"]},"reason":{"type":"string"},"patch":{"type":"string"}},"required":["status","reason","patch"],"additionalProperties":false}`
+const implementationPatchSchema = `{"type":"object","properties":{"status":{"enum":["changed","already_satisfied","blocked","design_revision_required"]},"reason":{"type":"string"},"patch":{"type":"string"},"revised_design":{"type":"string"},"revision_summary":{"anyOf":[` + designSummarySchema + `,{"type":"null"}]}},"required":["status","reason","patch","revised_design","revision_summary"],"additionalProperties":false}`
 
 const editBlockedPrefix = "edit: correction stopped: "
 
 type implementationEdit struct {
 	Status, Reason, Patch string
+	RevisedDesign         string         `json:"revised_design"`
+	RevisionSummary       *designSummary `json:"revision_summary"`
 }
 
 func (e implementationEdit) validate(hasFeedback bool) error {
 	reason := dashboardReviewText(e.Reason)
+	if e.RevisedDesign != "" || e.RevisionSummary != nil {
+		return fmt.Errorf("correction stopped: unexpected design revision")
+	}
 	switch {
 	case e.Status == "changed" && strings.TrimSpace(e.Patch) != "":
 		return nil
@@ -53,8 +60,10 @@ type implementationManifest struct {
 	ResumeTree                                          string
 	PreviousReviewTree                                  string
 	IssueRequirements                                   string
+	IssueDiscussion                                     []implementationIssueComment
 	VerifiedPrerequisites                               *verifiedPrerequisites
 	ConflictPaths                                       []string
+	AllowDesignRevision                                 bool
 }
 
 type reviewVerdict struct {
@@ -162,7 +171,8 @@ func (m implementationManifest) edit(dir string) error {
 	}
 	defer log.Close()
 	var stderr codexErrorStream
-	cmd.Stdout, cmd.Stderr = log, io.MultiWriter(log, &stderr)
+	// The CLI prints its entire input to stdout in text mode.
+	cmd.Stdout, cmd.Stderr = io.Discard, io.MultiWriter(log, &stderr)
 	isolateCommand(cmd, dir)
 	if err := cmd.Run(); err != nil {
 		return codexExecError(dir, "Codex edit", stderr.reached(), err)
@@ -175,6 +185,16 @@ func (m implementationManifest) edit(dir string) error {
 	if err := json.Unmarshal(data, &proposed); err != nil {
 		return err
 	}
+	if proposed.Status == "design_revision_required" {
+		if !m.AllowDesignRevision || proposed.Patch != "" || dashboardReviewText(proposed.Reason) == "" ||
+			proposed.RevisionSummary == nil || !proposed.RevisionSummary.valid() {
+			return fmt.Errorf("correction stopped: design revision is unavailable or the response is invalid")
+		}
+		if err := writeDesignRevision(dir, m.Design, proposed.RevisedDesign); err != nil {
+			return err
+		}
+		return fmt.Errorf("design revision requested: %s", dashboardReviewText(proposed.Reason))
+	}
 	if err := proposed.validate(strings.TrimSpace(m.Feedback) != ""); err != nil {
 		return err
 	}
@@ -182,15 +202,16 @@ func (m implementationManifest) edit(dir string) error {
 }
 
 func (m implementationManifest) editPayload() ([]byte, error) {
+	ctx := context.Background()
 	// Include the staged candidate even when the read-only agent cannot run Git.
 	// Expanded context supplies the current text of changed files on ordinary retries.
-	diff, err := gitRawOutput(context.Background(), m.Worktree, "diff", "--cached", "--no-ext-diff",
+	diff, err := gitRawOutput(ctx, m.Worktree, "diff", "--cached", "--no-ext-diff",
 		"--no-textconv", "--no-color", "--unified=1000000", m.Base)
 	if err != nil {
 		return nil, fmt.Errorf("read staged candidate for editing: %w", err)
 	}
 	if len(diff) > 256<<10 {
-		diff, err = gitRawOutput(context.Background(), m.Worktree, "diff", "--cached", "--no-ext-diff",
+		diff, err = gitRawOutput(ctx, m.Worktree, "diff", "--cached", "--no-ext-diff",
 			"--no-textconv", "--no-color", m.Base)
 		if err != nil {
 			return nil, fmt.Errorf("read staged candidate for editing: %w", err)
@@ -199,12 +220,77 @@ func (m implementationManifest) editPayload() ([]byte, error) {
 			return nil, fmt.Errorf("correction stopped: staged source diff exceeds the edit input limit")
 		}
 	}
+	source, err := indexedEditSource(ctx, m.Worktree)
+	if err != nil {
+		return nil, fmt.Errorf("read indexed source for editing: %w", err)
+	}
 	return json.Marshal(map[string]any{
 		"approved_design": m.Design, "issue_requirements": m.IssueRequirements,
+		"issue_discussion":       m.IssueDiscussion,
+		"allow_design_revision":  m.AllowDesignRevision,
 		"verified_prerequisites": m.VerifiedPrerequisites,
 		"previous_feedback":      dashboardSecrets.ReplaceAllString(m.Feedback, "[redacted]"),
 		"staged_diff_from_base":  dashboardSecrets.ReplaceAllString(string(diff), "[redacted]"),
+		"indexed_source":         source,
 	})
+}
+
+type editSource struct {
+	Paths     []string          `json:"paths"`
+	Files     map[string]string `json:"files"`
+	Truncated bool              `json:"truncated"`
+}
+
+func indexedEditSource(ctx context.Context, dir string) (editSource, error) {
+	const maxFileBytes, maxSourceBytes, maxPathBytes = 48 << 10, 224 << 10, 16 << 10
+	source := editSource{Paths: []string{}, Files: map[string]string{}}
+	entries, err := gitRawOutput(ctx, dir, "ls-files", "--cached", "--stage", "-z",
+		"--", "*.go", "go.mod", "*.sql", "*.proto")
+	if err != nil {
+		return source, err
+	}
+	var pathBytes, sourceBytes int
+	for _, entry := range strings.Split(string(entries), "\x00") {
+		metadata, path, ok := strings.Cut(entry, "\t")
+		fields := strings.Fields(metadata)
+		if !ok || len(fields) != 3 || fields[2] != "0" || !validCommitSHA(fields[1]) ||
+			(fields[0] != "100644" && fields[0] != "100755") || !utf8.ValidString(path) {
+			continue
+		}
+		if dashboardSecrets.MatchString(path) {
+			source.Truncated = true
+			continue
+		}
+		if pathBytes+len(path) > maxPathBytes || len(source.Paths) == 256 {
+			source.Truncated = true
+			break
+		}
+		pathBytes += len(path)
+		source.Paths = append(source.Paths, path)
+		sizeText, err := gitOutput(ctx, dir, "cat-file", "-s", fields[1])
+		if err != nil {
+			return source, err
+		}
+		size, err := strconv.Atoi(string(sizeText))
+		if err != nil || size < 0 {
+			return source, fmt.Errorf("Git returned an invalid blob size")
+		}
+		if size > maxFileBytes || size+sourceBytes > maxSourceBytes {
+			source.Truncated = true
+			continue
+		}
+		content, err := gitRawOutput(ctx, dir, "cat-file", "blob", fields[1])
+		if err != nil {
+			return source, err
+		}
+		if !utf8.Valid(content) || bytes.ContainsRune(content, 0) || dashboardSecrets.Match(content) {
+			source.Truncated = true
+			continue
+		}
+		source.Files[path] = string(content)
+		sourceBytes += len(content)
+	}
+	return source, nil
 }
 
 func (m implementationManifest) applyPatch(dir, patch string) error {

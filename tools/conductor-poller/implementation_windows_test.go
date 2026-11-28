@@ -28,6 +28,52 @@ func TestImplementationReusesOnlyMatchingPR(t *testing.T) {
 	}
 }
 
+func TestEditPayloadIncludesIndexedSourceWithoutStagedDiff(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := gitOutput(context.Background(), dir, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("init")
+	const code = "package transfer\n\nfunc receive() {}\n"
+	const tests = "package transfer\n\nimport \"testing\"\n\nfunc TestReceive(t *testing.T) {}\n"
+	write("transfer.go", code)
+	write("transfer_test.go", tests)
+	write("oversize.go", strings.Repeat("x", 49<<10))
+	write("secret.go", "// ghs_"+strings.Repeat("x", 24))
+	git("add", "--", "transfer.go", "transfer_test.go", "oversize.go", "secret.go")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "Base")
+	write("transfer.go", "unstaged")
+	write("untracked.go", "untracked")
+	m := implementationManifest{Worktree: dir, Base: git("rev-parse", "HEAD")}
+	data, err := m.editPayload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Diff   string     `json:"staged_diff_from_base"`
+		Source editSource `json:"indexed_source"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Diff != "" || len(payload.Source.Files) != 2 ||
+		payload.Source.Files["transfer.go"] != code || payload.Source.Files["transfer_test.go"] != tests ||
+		len(payload.Source.Paths) != 4 || !payload.Source.Truncated {
+		t.Fatal("expected clean staged diff and only the small, publishable files from the Git index")
+	}
+}
+
 func TestImplementationTreeRejectsEditsAfterValidation(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

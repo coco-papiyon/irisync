@@ -12,6 +12,23 @@ import (
 	"testing"
 )
 
+func TestDashboardCommentMarkdownRendersTablesAndOmitsRawHTML(t *testing.T) {
+	input := "## 設計\n\n| 項目 | 内容 |\n| --- | --- |\n| 反映 | **確認** |\n\n" +
+		"- [x] 検証\n\n```go\nfunc main() {}\n```\n\n" +
+		"[設計書](https://github.com/example/repo)\n\n" +
+		"<script>unsafe()</script>\n\n[危険](javascript:unsafe)"
+	got := renderCommentMarkdown(input)
+	for _, want := range []string{"<h2>設計</h2>", "<table>", "<th>項目</th>",
+		"<td><strong>確認</strong></td>", `type="checkbox"`, `<code class="language-go">`, `href="https://github.com/example/repo"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("Markdown did not render %q", want)
+		}
+	}
+	if strings.Contains(got, "<script") || strings.Contains(got, "javascript:") {
+		t.Fatal("Markdown emitted executable HTML or a script URL")
+	}
+}
+
 func TestDashboardLogAndHostBoundaries(t *testing.T) {
 	dir := t.TempDir()
 	secret := "ghs_" + strings.Repeat("x", 24)
@@ -49,7 +66,7 @@ func TestDashboardLogAndHostBoundaries(t *testing.T) {
 			}
 		}
 	}
-	if stop, err := startDashboard(context.Background(), "0.0.0.0:0", source.github, nil, true, ""); err == nil {
+	if stop, err := startDashboard(context.Background(), "0.0.0.0:0", source); err == nil {
 		stop()
 		t.Fatal("dashboard accepted a non-loopback listener")
 	}

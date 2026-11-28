@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -9,11 +10,30 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/renderer/html"
 )
 
 type dashboardConversationEntry struct {
 	Author, Body, State, URL string
+	BodyHTML                 string `json:",omitempty"`
 	At                       time.Time
+}
+
+// Goldmark's safe renderer omits raw HTML from untrusted GitHub comments.
+var dashboardMarkdown = goldmark.New(
+	goldmark.WithExtensions(extension.GFM),
+	goldmark.WithRendererOptions(html.WithHardWraps()),
+)
+
+func renderCommentMarkdown(body string) string {
+	var out bytes.Buffer
+	if err := dashboardMarkdown.Convert([]byte(body), &out); err != nil {
+		return ""
+	}
+	return out.String()
 }
 
 type dashboardApproval struct {
@@ -31,6 +51,7 @@ type dashboardApprovalRequest struct {
 	Number   int    `json:"number"`
 	Revision string `json:"revision"`
 	Author   string `json:"author"`
+	Comment  string `json:"comment"`
 }
 
 func validDashboardItem(kind string, number int) bool {
@@ -54,6 +75,12 @@ func (d dashboardSource) item(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		dashboardError(w, http.StatusBadGateway, "GitHub のコメント・レビューを取得できませんでした。")
 		return
+	}
+	for i := range discussion.Entries {
+		entry := &discussion.Entries[i]
+		if entry.Body != "" {
+			entry.BodyHTML = renderCommentMarkdown(entry.Body)
+		}
 	}
 	dashboardJSON(w, discussion)
 }
@@ -194,7 +221,11 @@ func dashboardDesignRequest(cfg config, comments []designComment, path, revision
 		if comment.ID <= request.ID || !strings.EqualFold(comment.User.Login, cfg.GitHubLogin) {
 			continue
 		}
-		if _, err := fmt.Sscanf(comment.Body, "第%d版の設計承認をお願いします。", &version); err != nil || version < 1 {
+		bodyText := comment.Body
+		if pos := strings.LastIndex(bodyText, designRequestSeparator); pos >= 0 {
+			bodyText = bodyText[pos+len(designRequestSeparator):]
+		}
+		if _, err := fmt.Sscanf(bodyText, "第%d版の設計承認をお願いします。", &version); err != nil || version < 1 {
 			continue
 		}
 		body := p.requestBody(path, revision, version)
@@ -245,7 +276,12 @@ func dashboardPullApproved(reviews []humanReview, actorID int64, sha string) boo
 
 func (d dashboardSource) approve(w http.ResponseWriter, r *http.Request, mu *sync.Mutex) {
 	var request dashboardApprovalRequest
-	if !decodeDashboardRequest(w, r, &request, 1024) {
+	if !decodeDashboardRequest(w, r, &request, 16<<10) {
+		return
+	}
+	comment := strings.TrimSpace(request.Comment)
+	if len(comment) > 8<<10 || strings.ContainsRune(comment, 0) {
+		dashboardError(w, http.StatusBadRequest, "承認コメントが長すぎるか、無効な文字が含まれています。")
 		return
 	}
 	if !validDashboardItem(request.Kind, request.Number) || !validCommitSHA(request.Revision) || !dashboardGitHubLogin.MatchString(request.Author) {
@@ -278,10 +314,18 @@ func (d dashboardSource) approve(w http.ResponseWriter, r *http.Request, mu *syn
 	if request.Kind == "pr" {
 		endpoint = fmt.Sprintf("repos/%s/pulls/%d/reviews", repo, request.Number)
 		payload = map[string]string{"event": "APPROVE", "commit_id": request.Revision}
+		if comment != "" {
+			payload["body"] = comment
+		}
+	} else if comment != "" {
+		payload["body"] += designApprovalNoteSeparator + comment
 	}
 	if err := human.mutate(r.Context(), http.MethodPost, endpoint, payload); err != nil {
 		dashboardError(w, http.StatusBadGateway, "承認を投稿できませんでした。GitHub の権限と承認状況を確認してください。")
 		return
+	}
+	if d.requestPoll != nil {
+		d.requestPoll()
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

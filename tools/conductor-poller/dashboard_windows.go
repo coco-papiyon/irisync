@@ -48,7 +48,7 @@ func runDashboardOnly(ctx context.Context, cfg config, github githubProject, con
 	if addr == "" {
 		addr = dashboardDefaultAddr
 	}
-	stop, err := startDashboard(ctx, addr, github, db, true, configPath)
+	stop, err := startDashboard(ctx, addr, dashboardSource{github: github, db: db, viewingOnly: true, configPath: configPath})
 	if err != nil {
 		return err
 	}
@@ -57,7 +57,7 @@ func runDashboardOnly(ctx context.Context, cfg config, github githubProject, con
 	return ctx.Err()
 }
 
-func startDashboard(ctx context.Context, addr string, github githubProject, db *sql.DB, viewingOnly bool, configPath string) (func(), error) {
+func startDashboard(ctx context.Context, addr string, source dashboardSource) (func(), error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || !net.ParseIP(host).IsLoopback() {
 		return nil, fmt.Errorf("dashboard_addr must use a loopback IP and port, such as %s", dashboardDefaultAddr)
@@ -67,7 +67,6 @@ func startDashboard(ctx context.Context, addr string, github githubProject, db *
 		return nil, fmt.Errorf("listen for Poller dashboard: %w", err)
 	}
 	address := listener.Addr().String()
-	source := dashboardSource{github: github, db: db, viewingOnly: viewingOnly, configPath: configPath}
 	server := &http.Server{
 		Handler: source.handler(address), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx },
@@ -77,7 +76,7 @@ func startDashboard(ctx context.Context, addr string, github githubProject, db *
 			slog.Error("Poller dashboard stopped", "error", err)
 		}
 	}()
-	slog.Info("Poller dashboard available", "url", "http://"+address, "dashboard_only", viewingOnly)
+	slog.Info("Poller dashboard available", "url", "http://"+address, "dashboard_only", source.viewingOnly)
 	return func() {
 		stop, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -92,6 +91,7 @@ type dashboardSource struct {
 	db          *sql.DB
 	viewingOnly bool
 	configPath  string
+	requestPoll func()
 }
 
 func (d dashboardSource) handler(host string) http.Handler {
