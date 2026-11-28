@@ -199,6 +199,12 @@ func applyResult(ctx context.Context, tx *sql.Tx, result ConfirmedResult, finger
 		if err := changed(update, err, "transfer attempt is not eligible for confirmation"); err != nil {
 			return err
 		}
+		if details.Destination != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE sync_audit SET outcome='confirmed',finished_at=? WHERE attempt_id=?`,
+				timestamp(time.Now()), result.TransferAttemptID); err != nil {
+				return err
+			}
+		}
 	} else {
 		var active int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM transfer_attempts

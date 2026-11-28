@@ -30,6 +30,10 @@ func IsTransferReservedName(name string) bool {
 	return strings.HasPrefix(strings.ToLower(name), ".irisync-transfer-")
 }
 
+func IsManagedName(name string) bool {
+	return IsTransferReservedName(name) || strings.EqualFold(name, BackupDirectory)
+}
+
 func openEntry(root *os.File, relative string) (*os.File, error) {
 	if err := ValidateRelativePath(relative); err != nil {
 		return nil, err

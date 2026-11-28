@@ -52,6 +52,7 @@ type Result struct {
 type Inventory struct {
 	Result
 	Directories []string
+	RootID      string
 	Complete    bool // A successful traversal completed, subject to Issues.
 }
 
@@ -67,17 +68,18 @@ type scanner struct {
 // A non-nil error indicates that the root could not be scanned or the scan
 // was canceled. Paths covered by issues, or by a root error, are unconfirmed.
 func Scan(ctx context.Context, rootPath string) (Result, error) {
-	return scanRoot(ctx, rootPath, nil)
+	return scanRoot(ctx, rootPath, nil, nil)
 }
 
 // ScanInventory walks the same root as Scan and also records directories.
 func ScanInventory(ctx context.Context, rootPath string) (Inventory, error) {
 	var directories []string
-	result, err := scanRoot(ctx, rootPath, &directories)
-	return Inventory{Result: result, Directories: directories, Complete: err == nil}, err
+	var rootID string
+	result, err := scanRoot(ctx, rootPath, &directories, &rootID)
+	return Inventory{Result: result, Directories: directories, RootID: rootID, Complete: err == nil}, err
 }
 
-func scanRoot(ctx context.Context, rootPath string, directories *[]string) (Result, error) {
+func scanRoot(ctx context.Context, rootPath string, directories *[]string, rootID *string) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{Issues: []Issue{{Kind: Unscanned, Err: err}}}, err
 	}
@@ -103,6 +105,12 @@ func scanRoot(ctx context.Context, rootPath string, directories *[]string) (Resu
 		return Result{}, fmt.Errorf("open scan root: %w", err)
 	}
 	defer root.Close()
+	if rootID != nil {
+		*rootID, err = transferIdentity(root)
+		if err != nil {
+			return Result{}, err
+		}
+	}
 	s := scanner{ctx: ctx, root: root, directories: directories}
 	openCurrentRoot := func() (*os.File, error) { return openRoot(absolute) }
 	if err := s.walk(root, "", openCurrentRoot); err != nil {
@@ -156,7 +164,7 @@ func (s *scanner) walk(directory *os.File, relative string, openCurrent func() (
 		// Ownership has not been established by a receiver ledger at scan
 		// time. Preserve and report every reserved entry rather than treating
 		// one as ordinary user data or silently discarding it.
-		if IsTransferReservedName(name) {
+		if IsManagedName(name) {
 			s.record(child, ReservedName, nil)
 			continue
 		}

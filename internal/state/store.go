@@ -87,6 +87,21 @@ CREATE TABLE transfer_receiver (
 );
 `
 
+const schemaV3 = `
+ALTER TABLE transfer_receiver ADD COLUMN mutation BLOB;
+CREATE TABLE sync_audit (
+    attempt_id TEXT PRIMARY KEY,
+    pair_id TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    directory_side TEXT NOT NULL,
+    details BLOB NOT NULL,
+    outcome TEXT NOT NULL,
+    reviewed INTEGER NOT NULL DEFAULT 0
+);
+`
+
 type Store struct {
 	db   *sql.DB
 	lock *os.File
@@ -179,17 +194,17 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	switch {
-	case id == applicationID && version == 2:
-		return tx.Commit()
-	case id == applicationID && version == 1:
-		if _, err := tx.ExecContext(ctx, schemaV2); err != nil {
-			return err
+	case id == applicationID && version >= 1 && version <= 3:
+		if version == 3 {
+			return tx.Commit()
 		}
-		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 2"); err != nil {
-			return err
+		if version == 1 {
+			if _, err := tx.ExecContext(ctx, schemaV2); err != nil {
+				return err
+			}
 		}
-		return tx.Commit()
-	case id == applicationID && version > 2:
+		return migrateV3(ctx, tx)
+	case id == applicationID && version > 3:
 		return fmt.Errorf("unsupported state database version %d", version)
 	case id != 0 || version != 0:
 		return errors.New("file is not an Irisync state database")
@@ -207,7 +222,17 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, schemaV2); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d; PRAGMA user_version = 2", applicationID)); err != nil {
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d", applicationID)); err != nil {
+		return err
+	}
+	return migrateV3(ctx, tx)
+}
+
+func migrateV3(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV3); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 3"); err != nil {
 		return err
 	}
 	return tx.Commit()

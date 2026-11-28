@@ -191,7 +191,7 @@ func TestRejectsFutureSchema(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "state.sqlite")
 	store := openTestStore(t, ctx, path)
-	_, err := store.db.ExecContext(ctx, "PRAGMA user_version = 3")
+	_, err := store.db.ExecContext(ctx, "PRAGMA user_version = 4")
 	must(t, err)
 	must(t, store.Close())
 	if store, err := Open(ctx, path); err == nil {

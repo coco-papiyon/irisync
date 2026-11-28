@@ -23,6 +23,8 @@ type TransferDetails struct {
 	TemporaryName      string
 	RecoveryName       string
 	MaxFileSize        int64
+	Delete             bool   `json:",omitempty"`
+	Conflict           string `json:",omitempty"`
 }
 
 type TransferAttempt struct {
@@ -60,12 +62,30 @@ func (s *Store) BeginTransfer(ctx context.Context, a TransferAttempt) error {
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `INSERT INTO transfer_attempts
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `INSERT INTO transfer_attempts
 		(attempt_id,queue_id,attempt,pair_id,relative_path,details,phase)
 		SELECT ?,id,attempts,pair_id,relative_path,?,'prepared' FROM sync_queue
 		WHERE id=? AND attempts=? AND pair_id=? AND relative_path=? AND status='running'`,
 		a.ID, data, a.QueueID, a.Attempt, a.PairID, a.Path)
-	return changed(result, err, "queue attempt is not running or has changed")
+	if err := changed(result, err, "queue attempt is not running or has changed"); err != nil {
+		return err
+	}
+	if a.Details.Destination != nil {
+		side := "remote"
+		if a.Details.Direction == "remote-to-local" {
+			side = "local"
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sync_audit(attempt_id,pair_id,relative_path,started_at,directory_side,details,outcome)
+			VALUES(?,?,?,?,?,?,'started')`, a.ID, a.PairID, a.Path, timestamp(time.Now()), side, data); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // PermitTransfer persists the possibility of application before permission is sent.
@@ -150,6 +170,9 @@ func (s *Store) ReleaseTransfer(ctx context.Context, a TransferAttempt) error {
 		return err
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE sync_audit SET outcome='reobserve',finished_at=? WHERE attempt_id=?`, timestamp(time.Now()), a.ID); err != nil {
+		return err
+	}
 	result, err := tx.ExecContext(ctx, `DELETE FROM transfer_attempts WHERE attempt_id=? AND phase!='confirmed'`, a.ID)
 	if err := changed(result, err, "no unresolved transfer"); err != nil {
 		return err
@@ -159,4 +182,9 @@ func (s *Store) ReleaseTransfer(ctx context.Context, a TransferAttempt) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *Store) RecordBackupReady(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE sync_audit SET outcome='backup_ready' WHERE attempt_id=? AND outcome='started'`, id)
+	return err
 }

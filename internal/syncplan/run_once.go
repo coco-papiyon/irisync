@@ -1,0 +1,215 @@
+package syncplan
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"time"
+
+	"github.com/coco-papiyon/irisync/internal/config"
+	"github.com/coco-papiyon/irisync/internal/remote"
+	"github.com/coco-papiyon/irisync/internal/scan"
+	"github.com/coco-papiyon/irisync/internal/state"
+)
+
+type RunResult struct {
+	Applied    int
+	Unresolved int
+}
+
+// RunOnce scans and processes a single pair. A failed or partial inventory
+// never establishes absence for an unverified path.
+func (e Executor) RunOnce(ctx context.Context, pair config.Pair) (RunResult, error) {
+	var report RunResult
+	if len(pair.Exclude) > 0 {
+		return report, errors.New("sync-once does not yet support configured exclusions")
+	}
+	local, err := scan.ScanInventory(ctx, pair.LocalPath)
+	if err != nil {
+		return report, err
+	}
+	remoteInventory, err := inventoryAgent(ctx, pair)
+	if err != nil {
+		return report, err
+	}
+	e.localRootID, e.agentRootID = local.RootID, remoteInventory.RootID
+	plan, err := Plan(ctx, e.Store, pair, local, remoteInventory)
+	if err != nil {
+		return report, err
+	}
+	generation, err := e.Store.StartScan(ctx, pair.ID)
+	if err != nil {
+		return report, err
+	}
+	observed := int64(len(local.Files) + len(remoteInventory.Files))
+	if err := e.Store.SaveScanProgress(ctx, pair.ID, generation, observed, &observed, nil); err != nil {
+		return report, err
+	}
+	for _, inventory := range []scan.Inventory{local, remoteInventory} {
+		for _, issue := range inventory.Issues {
+			if issue.Kind != scan.ReservedName {
+				report.Unresolved++
+			}
+		}
+	}
+	queue, err := e.Store.Queue(ctx, pair.ID)
+	if err != nil {
+		return report, err
+	}
+	byPath := make(map[string]state.QueueItem)
+	for _, q := range queue {
+		if _, exists := byPath[q.Path]; !exists {
+			byPath[q.Path] = q
+		}
+	}
+	var runErr error
+	for _, d := range plan {
+		if err := ctx.Err(); err != nil {
+			return report, errors.Join(runErr, err)
+		}
+		existing, queued := byPath[d.Path]
+		if d.Action == NoChange && !queued {
+			continue
+		}
+		if d.Action == Reobserve || d.Action == Conflict && !resolvable(d.Reason) {
+			report.Unresolved++
+			continue
+		}
+		var prior *state.File
+		baseline, found, err := e.Store.Baseline(ctx, pair.ID, d.Path)
+		if err != nil {
+			return report, err
+		}
+		if found {
+			prior = &baseline
+		}
+		id := existing.ID
+		if !queued {
+			id, err = e.Store.Enqueue(ctx, pair.ID, d.Path)
+			if err != nil {
+				return report, err
+			}
+		}
+		attempt, err := e.Store.Claim(ctx, id, time.Now())
+		if err != nil {
+			report.Unresolved++
+			runErr = errors.Join(runErr, err)
+			continue
+		}
+		outcome := TransferReobserve
+		switch d.Action {
+		case RefreshBaseline, RecordDeletion, NoChange:
+			err = e.applyObservation(ctx, pair, d, prior, id, attempt)
+			if err == nil {
+				outcome = TransferApplied
+			}
+		default:
+			outcome, err = e.Execute(ctx, pair, d, prior, id, attempt)
+		}
+		if outcome == TransferApplied && err == nil {
+			report.Applied++
+			continue
+		}
+		report.Unresolved++
+		runErr = errors.Join(runErr, err)
+		if outcome == TransferReobserve || outcome == TransferExisting || outcome == "" {
+			runErr = errors.Join(runErr, e.Store.RetryIfRunning(ctx, id, attempt))
+		}
+	}
+	pending, err := e.Store.Queue(ctx, pair.ID)
+	if err != nil {
+		return report, errors.Join(runErr, err)
+	}
+	if len(pending) > report.Unresolved {
+		report.Unresolved = len(pending)
+	}
+	transfers, err := e.Store.PendingTransfers(ctx, pair.ID)
+	if err != nil {
+		return report, errors.Join(runErr, err)
+	}
+	if len(transfers) > report.Unresolved {
+		report.Unresolved = len(transfers)
+	}
+	if report.Unresolved == 0 {
+		runErr = errors.Join(runErr, e.Store.CompleteInitialSync(ctx, pair.ID, generation, time.Now()))
+	}
+	return report, runErr
+}
+
+func resolvable(reason ConflictReason) bool {
+	switch reason {
+	case InitialDifference, BothUpdated, DeleteAndUpdate:
+		return true
+	}
+	return false
+}
+
+func inventoryAgent(ctx context.Context, pair config.Pair) (scan.Inventory, error) {
+	r, err := newObservationRequest(pair, "inventory")
+	if err != nil {
+		return scan.Inventory{}, err
+	}
+	s, err := remote.OpenTransferSession(ctx, pair.SSH)
+	if err != nil {
+		return scan.Inventory{}, err
+	}
+	defer s.Close()
+	return s.Inventory(ctx, r)
+}
+
+func newObservationRequest(pair config.Pair, path string) (remote.TransferRequest, error) {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return remote.TransferRequest{}, err
+	}
+	return remote.TransferRequest{Pair: pair.ID, Root: pair.RemotePath, Path: path, ID: hex.EncodeToString(nonce[:]), Direction: remote.Upload}, nil
+}
+
+func (e Executor) applyObservation(ctx context.Context, pair config.Pair, d Decision, prior *state.File, id, attempt int64) error {
+	r, err := newObservationRequest(pair, d.Path)
+	if err != nil {
+		return err
+	}
+	local, err := scan.Observe(ctx, pair.LocalPath, d.Path)
+	if err != nil {
+		return err
+	}
+	agent, err := observeAgent(ctx, pair, r)
+	if err != nil {
+		return err
+	}
+	if err := e.checkInventoryRoots(local, agent); err != nil {
+		return err
+	}
+	if !matches(local, d.Local) || !matches(agent, d.Remote) {
+		return errors.New("path changed after inventory")
+	}
+	if err := e.baseline(ctx, pair.ID, d.Path, prior); err != nil {
+		return err
+	}
+	var result state.File
+	switch d.Action {
+	case RefreshBaseline:
+		result = stateFile(d.Local.File)
+	case RecordDeletion:
+		if prior == nil {
+			return errors.New("missing previous baseline")
+		}
+		result = *prior
+		result.Deleted = true
+	case NoChange:
+		if prior == nil {
+			return errors.New("missing unchanged baseline")
+		}
+		result = *prior
+	}
+	return e.Store.Apply(ctx, state.ConfirmedResult{QueueID: id, Attempt: attempt, Baseline: result})
+}
+
+func (e Executor) checkInventoryRoots(local, agent scan.Observation) error {
+	if (e.localRootID != "" && e.localRootID != local.RootID) || (e.agentRootID != "" && e.agentRootID != agent.RootID) {
+		return errors.New("synchronization root changed after inventory")
+	}
+	return nil
+}
