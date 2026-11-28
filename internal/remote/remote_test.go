@@ -28,6 +28,9 @@ func TestMain(m *testing.M) {
 }
 
 func fixture(mode string) error {
+	if mode == "mutation-crash" {
+		return mutationCrashFixture()
+	}
 	if mode == "configured-agent" {
 		policy, err := LoadTransferPolicy(os.Getenv("IRISYNC_TEST_TRANSFER_POLICY"))
 		if err != nil {

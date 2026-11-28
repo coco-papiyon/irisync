@@ -15,45 +15,91 @@ import (
 
 const transferShare = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 
-func transferVolume(root *os.File, path string) (*os.File, error) {
+func validateTransferVolume(root *os.File, path string) error {
 	drive := filepath.VolumeName(path)
 	if len(drive) != 2 {
-		return nil, errors.New("transfer requires a local NTFS volume")
+		return errors.New("transfer requires a local NTFS volume")
 	}
 	mount, _ := windows.UTF16PtrFromString(drive + "\\")
 	if windows.GetDriveType(mount) != windows.DRIVE_FIXED {
-		return nil, errors.New("transfer requires a fixed local volume")
+		return errors.New("transfer requires a fixed local volume")
 	}
 	var name [32]uint16
 	var serial uint32
 	if err := windows.GetVolumeInformationByHandle(windows.Handle(root.Fd()), nil, 0, &serial, nil, nil, &name[0], uint32(len(name))); err != nil {
-		return nil, err
+		return err
 	}
 	if windows.UTF16ToString(name[:]) != "NTFS" {
-		return nil, errors.New("transfer requires NTFS")
+		return errors.New("transfer requires NTFS")
 	}
 	var guid [128]uint16
 	if err := windows.GetVolumeNameForVolumeMountPoint(mount, &guid[0], uint32(len(guid))); err != nil {
-		return nil, err
+		return err
 	}
 	volumeName := strings.TrimSuffix(windows.UTF16ToString(guid[:]), "\\")
-	var final [32768]uint16
-	n, err := windows.GetFinalPathNameByHandle(windows.Handle(root.Fd()), &final[0], uint32(len(final)), 1)
+	final, err := transferFinalPath(root)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if n >= uint32(len(final)) || !strings.HasPrefix(strings.ToUpper(windows.UTF16ToString(final[:n])), strings.ToUpper(volumeName+"\\")) {
-		return nil, errors.New("transfer root is on another volume")
+	if !strings.HasPrefix(strings.ToUpper(final), strings.ToUpper(volumeName+"\\")) {
+		return errors.New("transfer root is on another volume")
 	}
-	p, err := windows.UTF16PtrFromString(volumeName)
+	return nil
+}
+
+func transferFinalPath(file *os.File) (string, error) {
+	var buffer [32768]uint16
+	const volumeNameGUID = 1
+	n, err := windows.GetFinalPathNameByHandle(windows.Handle(file.Fd()), &buffer[0], uint32(len(buffer)), volumeNameGUID)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	h, err := windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, transferShare, nil, windows.OPEN_EXISTING, 0, 0)
+	if n == 0 || n >= uint32(len(buffer)) {
+		return "", errors.New("transfer path exceeds Windows limit")
+	}
+	return windows.UTF16ToString(buffer[:n]), nil
+}
+
+func preflightDirectorySync(dir *os.File) error { return syncTargetDirectory(dir) }
+
+func syncTargetDirectory(dir *os.File) error {
+	// The pinned lookup handles only need read access. Reopen the name
+	// solely for flushing and compare identities before using the handle.
+	// No mutation uses the name returned by GetFinalPathNameByHandle.
+	path, err := transferFinalPath(dir)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return os.NewFile(uintptr(h), volumeName), nil
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, transferShare, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
+	if err != nil {
+		return err
+	}
+	writable, err := checkedWindowsFile(h, path, true)
+	if err != nil {
+		return err
+	}
+	defer writable.Close()
+	if !sameHandle(dir, writable) {
+		return ErrOwnership
+	}
+	return writable.Sync()
+}
+
+func confirmTargetRemoval(dir *os.File, name string) error {
+	f, err := targetOpenArtifact(dir, name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	f.Close()
+	return ErrOwnership
 }
 
 func transferOpen(parent *os.File, name string, access, disposition, options, share uint32) (*os.File, error) {
@@ -65,12 +111,15 @@ func transferOpen(parent *os.File, name string, access, disposition, options, sh
 	attr.Length = uint32(unsafe.Sizeof(attr))
 	var h windows.Handle
 	var status windows.IO_STATUS_BLOCK
-	err = windows.NtCreateFile(&h, access, &attr, &status, nil, 0, share, disposition,
-		options|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
+	createOptions := options | windows.FILE_SYNCHRONOUS_IO_NONALERT
+	if options&windows.FILE_DIRECTORY_FILE == 0 || disposition != windows.FILE_CREATE {
+		createOptions |= windows.FILE_OPEN_REPARSE_POINT
+	}
+	err = windows.NtCreateFile(&h, access, &attr, &status, nil, 0, share, disposition, createOptions, 0, 0)
 	if err != nil {
 		return nil, transferWindowsError(err)
 	}
-	return checkedWindowsFile(h, name, options == windows.FILE_DIRECTORY_FILE)
+	return checkedWindowsFile(h, name, options&windows.FILE_DIRECTORY_FILE != 0)
 }
 
 func transferWindowsError(err error) error {
@@ -94,16 +143,18 @@ func targetDir(parent *os.File, name string, create bool) (*os.File, error) {
 		return checkedWindowsFile(h, name, true)
 	}
 	disposition := uint32(windows.FILE_OPEN)
+	options := uint32(windows.FILE_DIRECTORY_FILE)
 	if create {
 		disposition = windows.FILE_CREATE
+		options |= windows.FILE_WRITE_THROUGH
 	}
-	return transferOpen(parent, name, windows.FILE_GENERIC_READ, disposition, windows.FILE_DIRECTORY_FILE,
+	return transferOpen(parent, name, windows.FILE_GENERIC_READ, disposition, options,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
 }
 
 func targetCreate(parent *os.File, name string) (*os.File, error) {
 	return transferOpen(parent, name, windows.FILE_GENERIC_READ|windows.FILE_GENERIC_WRITE|windows.DELETE,
-		windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE, transferShare)
+		windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE|windows.FILE_WRITE_THROUGH, transferShare)
 }
 
 func targetOpenArtifact(parent *os.File, name string) (*os.File, error) {
@@ -144,7 +195,7 @@ func targetRename(parent, f *os.File, _, name string) error {
 }
 
 func targetRemove(parent, f *os.File, name string) error {
-	named, err := transferOpen(parent, name, windows.FILE_GENERIC_READ|windows.DELETE, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, transferShare)
+	named, err := transferOpen(parent, name, windows.FILE_GENERIC_READ|windows.DELETE, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE|windows.FILE_WRITE_THROUGH, transferShare)
 	if err != nil {
 		return err
 	}

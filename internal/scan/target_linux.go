@@ -12,25 +12,25 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func transferVolume(root *os.File, _ string) (*os.File, error) {
+func validateTransferVolume(root *os.File, _ string) error {
 	var stat unix.Statfs_t
 	if err := unix.Fstatfs(int(root.Fd()), &stat); err != nil {
-		return nil, err
+		return err
 	}
 	if stat.Type != unix.EXT4_SUPER_MAGIC {
-		return nil, errors.New("transfer requires local ext4")
+		return errors.New("transfer requires local ext4")
 	}
 	// ext2 and ext3 share ext4's statfs magic. Confirm the mount type.
 	var info unix.Statx_t
 	if err := unix.Statx(int(root.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_MNT_ID, &info); err != nil {
-		return nil, err
+		return err
 	}
 	if info.Mask&unix.STATX_MNT_ID == 0 {
-		return nil, errors.New("transfer mount ID unavailable")
+		return errors.New("transfer mount ID unavailable")
 	}
 	mounts, err := os.Open("/proc/self/mountinfo")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer mounts.Close()
 	mountID := strconv.FormatUint(info.Mnt_id, 10)
@@ -44,12 +44,16 @@ func transferVolume(root *os.File, _ string) (*os.File, error) {
 		_, tail, ok := strings.Cut(lines.Text(), " - ")
 		fsType, _, _ := strings.Cut(tail, " ")
 		if ok && fsType == "ext4" {
-			return nil, nil
+			return nil
 		}
 		break
 	}
-	return nil, errors.Join(errors.New("transfer requires a verified ext4 mount"), lines.Err())
+	return errors.Join(errors.New("transfer requires a verified ext4 mount"), lines.Err())
 }
+
+func preflightDirectorySync(_ *os.File) error         { return nil }
+func syncTargetDirectory(dir *os.File) error          { return dir.Sync() }
+func confirmTargetRemoval(_ *os.File, _ string) error { return nil }
 
 func targetDir(parent *os.File, name string, create bool) (*os.File, error) {
 	if create {

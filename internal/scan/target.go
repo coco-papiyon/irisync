@@ -20,7 +20,6 @@ type Target struct {
 	root, parent             *os.File
 	parents                  []*os.File
 	absolute, relative, name string
-	volume                   *os.File
 }
 
 func openTransferRoot(root, path string) (string, *os.File, error) {
@@ -62,8 +61,7 @@ func OpenTarget(root, path string, create bool) (_ *Target, retErr error) {
 			t.Close()
 		}
 	}()
-	t.volume, err = transferVolume(f, absolute)
-	if err != nil {
+	if err := validateTransferVolume(f, absolute); err != nil {
 		return nil, err
 	}
 	for _, part := range parts[:len(parts)-1] {
@@ -77,6 +75,9 @@ func OpenTarget(root, path string, create bool) (_ *Target, retErr error) {
 			return nil, ErrTargetExists
 		}
 		if errors.Is(err, fs.ErrNotExist) && create {
+			if err := preflightDirectorySync(t.parent); err != nil {
+				return nil, err
+			}
 			child, err = targetDir(t.parent, part, true)
 			if err == nil {
 				t.parents = append(t.parents, child)
@@ -99,6 +100,9 @@ func OpenTarget(root, path string, create bool) (_ *Target, retErr error) {
 	if err := t.recheck(); err != nil {
 		return nil, err
 	}
+	if err := preflightDirectorySync(t.parent); err != nil {
+		return nil, err
+	}
 	return t, nil
 }
 
@@ -107,16 +111,10 @@ func (t *Target) Close() {
 		_ = t.parents[i].Close()
 	}
 	_ = t.root.Close()
-	if t.volume != nil {
-		_ = t.volume.Close()
-	}
 }
 
 func (t *Target) flush(dir *os.File) error {
-	if t.volume != nil {
-		return t.volume.Sync()
-	}
-	return dir.Sync()
+	return syncTargetDirectory(dir)
 }
 
 func sameHandle(a, b *os.File) bool {
@@ -415,6 +413,9 @@ func (t *Target) removeFrom(dir *os.File, name, identity string) error {
 		return err
 	}
 	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := confirmTargetRemoval(dir, name); err != nil {
 		return err
 	}
 	return t.flush(dir)
