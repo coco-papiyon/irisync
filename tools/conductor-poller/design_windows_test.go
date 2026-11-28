@@ -3,10 +3,90 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestWriteDesignRevision(t *testing.T) {
+	dir := t.TempDir()
+	const approved = "# Design\n\nOriginal.\n"
+	for _, bad := range []string{approved, "not a design", "# Design\n\nghs_" + strings.Repeat("x", 24)} {
+		if err := writeDesignRevision(dir, approved, bad); err == nil {
+			t.Fatal("accepted an unchanged, invalid, or sensitive revision")
+		}
+	}
+	path := filepath.Join(dir, pendingDesignRevisionFile)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("invalid proposal left a revision: %v", err)
+	}
+	if err := writeDesignRevision(dir, approved, "# Design\r\n\r\nRevised.\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "# Design\n\nRevised.\n" {
+		t.Fatalf("pending design was not saved as normalized Markdown: %v", err)
+	}
+}
+
+func TestDesignCommentPostsOnlySummaryAndPreservesApproval(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	cfg := config{GitHubLogin: "automation", DesignApproverIDs: []int64{1}}
+	p := poller{cfg: cfg}
+	path := "docs/design/issues/issue-29.md"
+	request := p.requestBody(path, sha, 1)
+	summary := designSummary{Overview: "新規ファイルを転送する。", OpenQuestions: []string{"再試行の上限"}}
+	body := designSummaryComment(summary, request, sha)
+	if !strings.Contains(body, "**設計ステータス** 承認待ち") ||
+		!strings.Contains(body, "**概要** 新規ファイルを転送する。") ||
+		!strings.Contains(body, "**未確定事項**\n\n- 再試行の上限") ||
+		!strings.HasSuffix(body, designRequestSeparator+request) {
+		t.Fatal("comment omitted the summary or approval request")
+	}
+	now := time.Now().UTC()
+	posted := designComment{ID: 10, Body: body}
+	posted.User.Login, posted.User.ID = "automation", 2
+	approval := designComment{ID: 11, Body: "/approve-design", CreatedAt: now, UpdatedAt: now}
+	approval.User.Login, approval.User.ID, approval.User.Type = "human", 1, "User"
+	if got := findApproval([]designComment{posted, approval}, cfg, request, sha); got.ID != 11 {
+		t.Fatal("new request did not accept valid approval")
+	}
+	if got := dashboardDesignRequest(cfg, []designComment{posted}, path, sha); got.ID != 10 {
+		t.Fatal("dashboard did not recognize request")
+	}
+	if matchesDesignRequest(posted, cfg, request, strings.Repeat("b", 40)) {
+		t.Fatal("accepted another revision")
+	}
+}
+
+func TestDesignSummaryFollowsTheExactDesignContent(t *testing.T) {
+	ctx := context.Background()
+	db, closeState, err := openState(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeState()
+	p := poller{db: db}
+	const design = "# 設計全文\n\n内部の詳細手順\n"
+	summary := designSummary{Overview: "転送を検証する。", OpenQuestions: []string{}}
+	if err := p.saveDesignSummary(ctx, "issue", design, summary); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := p.loadDesignSummary(ctx, "issue", design)
+	if err != nil || !saved.valid() {
+		t.Fatalf("could not reload summary: %v", err)
+	}
+	comment := designSummaryComment(saved, "承認してください。", strings.Repeat("a", 40))
+	if strings.Contains(comment, "内部の詳細手順") || !strings.Contains(comment, "**未確定事項**\n\nなし") {
+		t.Fatal("comment included the full design or did not report an empty list")
+	}
+	missing, err := p.loadDesignSummary(ctx, "issue", design+"人間の編集\n")
+	if err != nil || missing.valid() {
+		t.Fatalf("a changed design inherited the previous summary: %v", err)
+	}
+}
 
 func TestDesignSkillReceivesIssueAndReferenceDocuments(t *testing.T) {
 	secret := "ghs_" + strings.Repeat("x", 24)
@@ -62,6 +142,14 @@ func TestDesignApprovalRequiresCurrentRequestAndAuthorizedUser(t *testing.T) {
 	valid := comment(17, 1, "owner", "/approve-design")
 	if result := findApproval([]designComment{valid, request}, cfg, request.Body, sha); result.ID != valid.ID {
 		t.Fatalf("did not accept valid approval: %d", result.ID)
+	}
+	withNote := comment(17, 1, "owner", "/approve-design "+sha+designApprovalNoteSeparator+"実装時は境界値を確認してください。")
+	if result := findApproval([]designComment{withNote, request}, cfg, request.Body, sha); result.ID != withNote.ID {
+		t.Fatal("did not accept a dashboard approval with a comment")
+	}
+	withNote.Body = "/approve-design " + other + designApprovalNoteSeparator + "/approve-design " + sha
+	if result := findApproval([]designComment{withNote, request}, cfg, request.Body, sha); result.ID != 0 {
+		t.Fatal("accepted a different design SHA from the comment body")
 	}
 	newRequest := comment(18, 2, "automation", p.requestBody(path, sha, 2))
 	if result := findApproval([]designComment{request, valid, newRequest}, cfg, newRequest.Body, sha); result.ID != 0 {

@@ -12,7 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -69,8 +73,24 @@ func (s *state) codexUsage(ctx context.Context) (codexUsageStatus, error) {
 func readCodexLimits(ctx context.Context, dir string) (codexLimits, error) {
 	ctx, cancel := context.WithTimeout(ctx, codexUsageTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "codex", "app-server", "--listen", "stdio://")
+	exe, err := os.Executable()
+	if err != nil {
+		return codexLimits{}, err
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return codexLimits{}, err
+	}
+	defer windows.CloseHandle(job)
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		return codexLimits{}, err
+	}
+	// The helper waits for a byte so all descendants enter the job before Codex starts.
+	cmd := exec.Command(exe, childFlag, "codex", "app-server", "--listen", "stdio://")
 	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
 	isolateCommand(cmd, dir)
 	input, err := cmd.StdinPipe()
 	if err != nil {
@@ -87,9 +107,32 @@ func readCodexLimits(ctx context.Context, dir string) (codexLimits, error) {
 		return codexLimits{}, err
 	}
 	defer func() {
-		_ = cmd.Process.Kill()
+		_ = windows.TerminateJobObject(job, 1)
 		_ = cmd.Wait()
 	}()
+	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
+	if err == nil {
+		err = windows.AssignProcessToJobObject(job, process)
+		windows.CloseHandle(process)
+	}
+	if err != nil {
+		_ = cmd.Process.Kill()
+		return codexLimits{}, err
+	}
+	finished := make(chan struct{})
+	stopped := make(chan struct{})
+	defer func() { close(finished); <-stopped }()
+	go func() {
+		defer close(stopped)
+		select {
+		case <-ctx.Done():
+			_ = windows.TerminateJobObject(job, 1)
+		case <-finished:
+		}
+	}()
+	if _, err := input.Write([]byte{1}); err != nil {
+		return codexLimits{}, err
+	}
 	return fetchCodexLimits(input, output)
 }
 

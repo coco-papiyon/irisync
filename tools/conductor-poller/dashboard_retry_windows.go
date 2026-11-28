@@ -138,5 +138,8 @@ func (d dashboardSource) retryImplementation(w http.ResponseWriter, r *http.Requ
 		dashboardError(w, http.StatusBadGateway, "Project のステータスを変更できませんでした。Blocked の場合は再度実装を再開できます。")
 		return
 	}
+	if d.requestPoll != nil {
+		d.requestPoll()
+	}
 	w.WriteHeader(http.StatusNoContent)
 }

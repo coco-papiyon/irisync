@@ -92,13 +92,30 @@ dialog::backdrop { background: rgb(9 21 43 / 60%); }
 .approval-panel { background: #f4f7fc; border-block: 1px solid var(--border); }
 .approval-panel a, .discussion a { color: var(--link); }
 .approval-panel p { margin: 0; font-size: 13px; }
+.approval-editor { display: grid; gap: 12px; padding: 16px; }
+.approval-editor p { margin: 0; }
+.approval-editor textarea { width: 100%; box-sizing: border-box; font: inherit; resize: vertical; }
 .primary-action { background: #204d8b; border: 1px solid #204d8b; border-radius: 7px; color: #fff; padding: 7px 15px; font-weight: 650; }
 .primary-action:hover { background: #183d73; }
 .primary-action:disabled { opacity: .6; cursor: progress; }
 .discussion { display: grid; gap: 10px; padding: 12px 17px; max-height: 320px; overflow: auto; }
 .discussion article { border: 1px solid var(--border); border-radius: 7px; min-width: 0; overflow: hidden; }
 .comment-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font-size: 13px; background: #f4f7fc; padding: 8px 12px; }
-.comment-body { margin: 0; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.comment-body { margin: 0; padding: 10px 12px; overflow-wrap: anywhere; }
+.comment-plain { white-space: pre-wrap; }
+.comment-body > :first-child { margin-top: 0; }
+.comment-body > :last-child { margin-bottom: 0; }
+.comment-body h1, .comment-body h2, .comment-body h3,
+.comment-body h4, .comment-body h5, .comment-body h6 { margin-block: 1em .4em; padding: 0; font-size: 1em; }
+.comment-body h1 { font-size: 1.3em; }
+.comment-body h2 { font-size: 1.15em; }
+.comment-body blockquote { margin-inline: 0; padding-inline-start: 12px; border-inline-start: 3px solid var(--border); color: var(--muted); }
+.comment-body :not(pre) > code { padding: 1px 4px; border-radius: 3px; background: #edf1f7; }
+.comment-body pre { min-height: 0; padding: 10px 12px; border-radius: 5px; white-space: pre; overflow-wrap: normal; }
+.comment-body input[type="checkbox"] { min-height: 0; }
+.comment-table { margin-block: 10px; max-width: 100%; overflow-x: auto; }
+.comment-table thead { position: static; }
+.comment-table th, .comment-table td { min-width: 0; padding: 6px 10px; border: 1px solid var(--border); white-space: normal; }
 #log-title { overflow-wrap: anywhere; font: 650 14px/1.4 ui-monospace, Consolas, monospace; }
 pre { margin: 0; padding: 18px; min-height: 12rem; max-height: 66vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #e8eff9; background: #13223a; font: 13px/1.6 ui-monospace, Consolas, monospace; }
 .visually-hidden, .skip-link:not(:focus) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

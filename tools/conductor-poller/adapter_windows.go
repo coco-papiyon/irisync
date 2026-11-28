@@ -11,11 +11,13 @@ import (
 	"strings"
 )
 
-const designOutputSchema = `{"type":"object","properties":{"markdown":{"type":"string"}},"required":["markdown"],"additionalProperties":false}`
+const designSummarySchema = `{"type":"object","properties":{"overview":{"type":"string"},"open_questions":{"type":"array","items":{"type":"string"}}},"required":["overview","open_questions"],"additionalProperties":false}`
+const designOutputSchema = `{"type":"object","properties":{"markdown":{"type":"string"},"summary":` + designSummarySchema + `},"required":["markdown","summary"],"additionalProperties":false}`
 
 type designOutput struct {
-	Markdown string       `json:"markdown"`
-	Usage    *designUsage `json:"usage,omitempty"`
+	Markdown string        `json:"markdown"`
+	Summary  designSummary `json:"summary"`
+	Usage    *designUsage  `json:"usage,omitempty"`
 }
 
 type designUsage struct {
@@ -98,6 +100,9 @@ func runDesignAdapter(inputPath, outputPath string) error {
 	}
 	if !validDesign(result.Markdown) {
 		return fmt.Errorf("Codex did not produce a valid Markdown design")
+	}
+	if !result.Summary.valid() {
+		return fmt.Errorf("Codex did not produce a valid design summary")
 	}
 	result.Usage = usage
 	out, err := json.Marshal(result)

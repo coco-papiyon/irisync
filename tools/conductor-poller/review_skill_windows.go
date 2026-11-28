@@ -85,3 +85,59 @@ func (g githubProject) reviewIssueRequirements(ctx context.Context, item project
 	}
 	return dashboardSecrets.ReplaceAllString(issue.Title+"\n\n"+issue.Body, "[redacted]"), nil
 }
+
+type implementationIssueComment struct {
+	ID   int64  `json:"id"`
+	Body string `json:"body"`
+}
+
+func (g githubProject) loadImplementationIssue(ctx context.Context, item projectIssue, job *implementationManifest) error {
+	requirements, err := g.reviewIssueRequirements(ctx, item)
+	if err != nil {
+		return err
+	}
+	comments, err := g.comments(ctx, item.Number)
+	if err != nil {
+		return fmt.Errorf("read implementation Issue #%d discussion: %w", item.Number, err)
+	}
+	job.IssueRequirements = requirements
+	job.IssueDiscussion = implementationIssueDiscussion(comments, g.cfg.GitHubLogin)
+	return nil
+}
+
+func implementationIssueDiscussion(comments []designComment, automationLogin string) []implementationIssueComment {
+	const maxBytes = 24 << 10
+	discussion := []implementationIssueComment{}
+	var used int
+	// GitHub returns Issue comments in ascending ID order. Keep the newest
+	// human discussion first when it exceeds the input budget.
+	for i := len(comments) - 1; i >= 0 && used < maxBytes; i-- {
+		comment := comments[i]
+		if comment.User.Type != "User" {
+			continue
+		}
+		body := strings.TrimSpace(dashboardSecrets.ReplaceAllString(comment.Body, "[redacted]"))
+		if command, note, ok := strings.Cut(body, designApprovalNoteSeparator); ok &&
+			strings.HasPrefix(command, designApprovalCommand+" ") && validCommitSHA(strings.TrimPrefix(command, designApprovalCommand+" ")) {
+			body = strings.TrimSpace(note)
+		} else if body == designApprovalCommand || strings.HasPrefix(body, designApprovalCommand+" ") {
+			continue
+		}
+		if body == "" {
+			continue
+		}
+		if strings.EqualFold(comment.User.Login, automationLogin) &&
+			(strings.HasPrefix(body, "<!-- irisync-design:") ||
+				(strings.HasPrefix(body, "第") && strings.Contains(body, "版の設計承認をお願いします。") &&
+					strings.HasSuffix(strings.SplitN(body, "\n", 2)[0], "版の設計承認をお願いします。"))) {
+			continue
+		}
+		body = boundedReviewText(body)
+		if used+len(body) > maxBytes {
+			break
+		}
+		discussion = append(discussion, implementationIssueComment{ID: comment.ID, Body: body})
+		used += len(body)
+	}
+	return discussion
+}

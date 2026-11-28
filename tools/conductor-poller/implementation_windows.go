@@ -23,6 +23,11 @@ type implementationRecord struct {
 }
 
 func (p *poller) advanceImplementation(ctx context.Context, item projectIssue) error {
+	if item.Status == "Implementing" {
+		if pending, err := p.reviewPendingDesignRevision(ctx, item); pending || err != nil {
+			return err
+		}
+	}
 	ref, err := p.approvedImplementation(ctx, item)
 	if err != nil {
 		return err
@@ -66,6 +71,12 @@ func (p *poller) advanceImplementation(ctx context.Context, item projectIssue) e
 	}
 	if record.commit == "" {
 		commit, err := p.runImplementation(ctx, item, ref, branch, record)
+		if errors.Is(err, errDesignRevisionRequested) {
+			pending, reviseErr := p.reviewPendingDesignRevision(ctx, item)
+			if pending || reviseErr != nil {
+				return reviseErr
+			}
+		}
 		if errors.Is(err, errImplementationAttempts) {
 			return p.github.setDesignStatus(ctx, item, "Blocked")
 		}
@@ -162,6 +173,7 @@ func (p *poller) runImplementation(ctx context.Context, item projectIssue, ref d
 		ConductorExecutable: p.conductor.executable,
 		Validator:           filepath.Join(p.cfg.WorkDir, ".conductor", "scripts", "validate-implementation.ps1"),
 		Feedback:            strings.TrimSpace(implementationStepFeedback(previous) + "\n" + previousReview + "\n" + validationFailure),
+		AllowDesignRevision: true,
 	}
 	if previousReview != "" {
 		job.PreviousReviewTree = readFeedback(reviewDir, "validated-tree")
@@ -180,11 +192,9 @@ func (p *poller) runImplementation(ctx context.Context, item projectIssue, ref d
 		return "", err
 	}
 	job.VerifiedPrerequisites = prerequisites
-	requirements, err := p.github.reviewIssueRequirements(ctx, item)
-	if err != nil {
+	if err := p.github.loadImplementationIssue(ctx, item, &job); err != nil {
 		return "", err
 	}
-	job.IssueRequirements = requirements
 	attempt := record.attempts + 1
 	if retryGranted && previousReview == "" && (!implementationEditBlocked(previous) || validationFailure != "") {
 		job.reuseStagedImplementation(ctx)
@@ -221,6 +231,11 @@ func (p *poller) runImplementation(ctx context.Context, item projectIssue, ref d
 		"--input", "adapter="+self, "--input", "manifest="+manifestPath)
 	if codexAttemptLimited(dir) {
 		return "", p.deferCodexAttempt(ctx, "implementation attempt", item.ID+":"+ref.Head, attempt)
+	}
+	if _, proposalErr := os.Stat(filepath.Join(dir, pendingDesignRevisionFile)); proposalErr == nil {
+		return "", errDesignRevisionRequested
+	} else if !errors.Is(proposalErr, os.ErrNotExist) {
+		return "", proposalErr
 	}
 	if ctx.Err() == nil && implementationEditBlocked(dir) {
 		return "", stopAfterEdit()

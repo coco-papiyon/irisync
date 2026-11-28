@@ -65,6 +65,12 @@ CREATE TABLE IF NOT EXISTS designs (
     approval_comment_id INTEGER NOT NULL DEFAULT 0,
     approver_id INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS design_summaries (
+	issue_id TEXT NOT NULL,
+	markdown_hash TEXT NOT NULL,
+	summary_json TEXT NOT NULL,
+	PRIMARY KEY (issue_id, markdown_hash)
+);
 CREATE TABLE IF NOT EXISTS implementations (
     issue_id TEXT NOT NULL,
     design_sha TEXT NOT NULL,

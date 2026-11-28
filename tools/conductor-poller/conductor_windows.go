@@ -172,6 +172,7 @@ func runChild(args []string) int {
 		return 1
 	}
 	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Stdin = os.Stdin
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		var exit *exec.ExitError

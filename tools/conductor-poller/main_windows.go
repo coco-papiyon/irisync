@@ -80,18 +80,23 @@ func run(ctx context.Context, configPath string, once, dashboardOnly bool) error
 		return err
 	}
 	defer closeState()
+	conductor, err := newConductor(cfg)
+	if err != nil {
+		return err
+	}
+	p := &poller{cfg: cfg, github: gh, conductor: conductor, db: db, workflowDone: make(chan struct{}, 1)}
 	if cfg.DashboardAddr != "" {
-		stop, err := startDashboard(ctx, cfg.DashboardAddr, gh, db.db, false, configPath)
+		source := dashboardSource{github: gh, db: db.db, configPath: configPath}
+		if !once {
+			source.requestPoll = p.requestPoll
+		}
+		stop, err := startDashboard(ctx, cfg.DashboardAddr, source)
 		if err != nil {
 			return err
 		}
 		defer stop()
 	}
-	conductor, err := newConductor(cfg)
-	if err != nil {
-		return err
-	}
-	return (&poller{cfg: cfg, github: gh, conductor: conductor, db: db}).loop(ctx, once)
+	return p.loop(ctx, once)
 }
 
 type poller struct {
@@ -110,16 +115,15 @@ type poller struct {
 
 func (p *poller) loop(ctx context.Context, once bool) error {
 	p.slots = make(chan struct{}, p.cfg.ParallelRuns)
-	p.workflowDone = make(chan struct{}, 1)
 	p.activeDesigns = make(map[string]bool)
 	p.retryAfter = make(map[string]time.Time)
 	defer p.workers.Wait()
-	p.refreshCodexUsage(ctx)
-	if !once {
+	{
 		monitorCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
+			p.refreshCodexUsage(monitorCtx)
 			p.watchCodexUsage(monitorCtx)
 		}()
 		defer func() {
