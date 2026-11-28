@@ -60,6 +60,33 @@ CREATE TABLE sync_receipts (
 );
 `
 
+const schemaV2 = `
+ALTER TABLE sync_queue ADD COLUMN last_outcome TEXT;
+CREATE TABLE transfer_attempts (
+    attempt_id TEXT PRIMARY KEY NOT NULL,
+    queue_id INTEGER NOT NULL,
+    attempt INTEGER NOT NULL CHECK (attempt > 0),
+    pair_id TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    details BLOB NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('prepared','possible_apply','confirmed')),
+    cleanup_pending INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (queue_id, attempt)
+);
+CREATE UNIQUE INDEX transfer_active_path ON transfer_attempts(pair_id, relative_path)
+    WHERE phase != 'confirmed';
+CREATE TABLE transfer_receiver (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    request BLOB NOT NULL,
+    root_id TEXT NOT NULL,
+    parent_id TEXT NOT NULL,
+    identity TEXT NOT NULL DEFAULT '',
+    has_proof INTEGER NOT NULL DEFAULT 0,
+    rejected INTEGER NOT NULL DEFAULT 0,
+    published INTEGER NOT NULL DEFAULT 0
+);
+`
+
 type Store struct {
 	db   *sql.DB
 	lock *os.File
@@ -152,9 +179,17 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	switch {
-	case id == applicationID && version == 1:
+	case id == applicationID && version == 2:
 		return tx.Commit()
-	case id == applicationID && version > 1:
+	case id == applicationID && version == 1:
+		if _, err := tx.ExecContext(ctx, schemaV2); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 2"); err != nil {
+			return err
+		}
+		return tx.Commit()
+	case id == applicationID && version > 2:
 		return fmt.Errorf("unsupported state database version %d", version)
 	case id != 0 || version != 0:
 		return errors.New("file is not an Irisync state database")
@@ -169,7 +204,10 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, schemaV1); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d; PRAGMA user_version = 1", applicationID)); err != nil {
+	if _, err := tx.ExecContext(ctx, schemaV2); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d; PRAGMA user_version = 2", applicationID)); err != nil {
 		return err
 	}
 	return tx.Commit()

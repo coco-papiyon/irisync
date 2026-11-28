@@ -186,7 +186,7 @@ func receiveScan(in io.Reader) (scan.Result, error) {
 
 func validIssue(issue scanIssue) bool {
 	switch issue.Kind {
-	case scan.InvalidName, scan.NameCollision, scan.Excluded, scan.Unreadable, scan.Changed, scan.Unscanned:
+	case scan.InvalidName, scan.NameCollision, scan.Excluded, scan.Unreadable, scan.Changed, scan.Unscanned, scan.ReservedName:
 	default:
 		return false
 	}

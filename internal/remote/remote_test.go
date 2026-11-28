@@ -28,6 +28,13 @@ func TestMain(m *testing.M) {
 }
 
 func fixture(mode string) error {
+	if mode == "configured-agent" {
+		policy, err := LoadTransferPolicy(os.Getenv("IRISYNC_TEST_TRANSFER_POLICY"))
+		if err != nil {
+			return err
+		}
+		return ServeWithTransferPolicy(context.Background(), os.Stdin, os.Stdout, os.Stderr, policy)
+	}
 	if mode == "agent" {
 		_, _ = os.Stderr.WriteString("fixture: separated diagnostic\n")
 		return Serve(context.Background(), os.Stdin, os.Stdout, os.Stderr)
@@ -49,8 +56,14 @@ func fixture(mode string) error {
 		reply.Version++
 	case "feature":
 		reply.Features = nil
+	case "transfer":
+		reply.Features = append(reply.Features, transferFeature)
 	}
 	if err := writeMessage(os.Stdout, reply); err != nil {
+		return err
+	}
+	if mode == "transfer" {
+		_, err := io.Copy(io.Discard, os.Stdin)
 		return err
 	}
 	if mode != "partial" {

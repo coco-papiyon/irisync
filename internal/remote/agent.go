@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 
 	"github.com/coco-papiyon/irisync/internal/scan"
 )
@@ -17,12 +18,48 @@ func Serve(ctx context.Context, in io.ReadCloser, out io.WriteCloser, diagnostic
 
 func serve(ctx context.Context, in io.ReadCloser, out io.WriteCloser, diagnostics io.Writer,
 	walk func(context.Context, string) (scan.Result, error)) error {
+	return serveWithPolicy(ctx, in, out, diagnostics, walk, nil)
+}
+
+func ServeWithTransferPolicy(ctx context.Context, in io.ReadCloser, out io.WriteCloser, diagnostics io.Writer, policy TransferPolicy) error {
+	return serveWithPolicy(ctx, in, out, diagnostics, scan.Scan, policy)
+}
+
+func serveWithPolicy(ctx context.Context, in io.ReadCloser, out io.WriteCloser, diagnostics io.Writer,
+	walk func(context.Context, string) (scan.Result, error), policy TransferPolicy) error {
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer in.Close()
+	defer out.Close()
 	stopClosing := context.AfterFunc(ctx, func() {
 		in.Close()
 		out.Close()
 	})
 	defer stopClosing()
+	initial, _, err := readMessage(in)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if initial.Type != "hello" {
+		return ErrProtocol
+	}
+	if !compatible(initial) {
+		return writeMessage(out, message{Type: "failure", Code: "incompatible"})
+	}
+	reply := hello()
+	transferMode := len(policy) > 0 && slices.Contains(initial.Features, transferFeature)
+	if transferMode {
+		reply.Features = append(reply.Features, transferFeature)
+	}
+	if err := writeMessage(out, reply); err != nil {
+		return err
+	}
+	if transferMode {
+		return serveTransfer(ctx, in, out, policy)
+	}
 	requests := make(chan message, 1)
 	readerDone := make(chan struct{})
 	var inputErr error
@@ -54,20 +91,6 @@ func serve(ctx context.Context, in io.ReadCloser, out io.WriteCloser, diagnostic
 		out.Close()
 		<-readerDone
 	}()
-	initial, ok := <-requests
-	if !ok {
-		<-readerDone
-		return inputErr
-	}
-	if initial.Type != "hello" {
-		return ErrProtocol
-	}
-	if !compatible(initial) {
-		return writeMessage(out, message{Type: "failure", Code: "incompatible"})
-	}
-	if err := writeMessage(out, hello()); err != nil {
-		return err
-	}
 	for request := range requests {
 		if ctx.Err() != nil {
 			break

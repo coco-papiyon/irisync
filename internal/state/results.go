@@ -77,7 +77,8 @@ func readBaseline(row rowScanner, prefix ...any) (File, error) {
 
 type ConfirmedResult struct {
 	QueueID                int64
-	Attempt                int64 `json:"-"` // Claim token, excluded from the durable result fingerprint.
+	Attempt                int64  `json:"-"` // Claim token, excluded from the durable result fingerprint.
+	TransferAttemptID      string `json:",omitempty"`
 	Baseline               File
 	ProgressGeneration     int64 // Zero leaves progress unchanged.
 	InitialSyncCompletedAt *time.Time
@@ -163,6 +164,51 @@ func applyResult(ctx context.Context, tx *sql.Tx, result ConfirmedResult, finger
 	if err != nil {
 		return err
 	}
+	if result.TransferAttemptID != "" {
+		var evidence []byte
+		err := tx.QueryRowContext(ctx, `SELECT details FROM transfer_attempts
+			WHERE attempt_id=? AND queue_id=? AND attempt=? AND pair_id=? AND relative_path=? AND phase='possible_apply'`,
+			result.TransferAttemptID, result.QueueID, result.Attempt, pair, path).Scan(&evidence)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("transfer attempt is not eligible for confirmation")
+		}
+		if err != nil {
+			return err
+		}
+		var details TransferDetails
+		if err := json.Unmarshal(evidence, &details); err != nil {
+			return err
+		}
+		if !sameTransferFile(details.Expected, result.Baseline) {
+			return errors.New("confirmed baseline differs from transfer evidence")
+		}
+		old, err := readBaseline(tx.QueryRowContext(ctx, `SELECT kind,size,sha256,mtime,deleted FROM sync_files
+			WHERE pair_id=? AND relative_path=?`, pair, path))
+		if errors.Is(err, sql.ErrNoRows) {
+			if details.Baseline != nil {
+				return errors.New("transfer baseline disappeared")
+			}
+		} else if err != nil {
+			return err
+		} else if details.Baseline == nil || !sameTransferFile(old, *details.Baseline) {
+			return errors.New("transfer baseline changed")
+		}
+		update, err := tx.ExecContext(ctx, `UPDATE transfer_attempts SET phase='confirmed'
+			WHERE attempt_id=? AND queue_id=? AND attempt=? AND pair_id=? AND relative_path=? AND phase='possible_apply'`,
+			result.TransferAttemptID, result.QueueID, result.Attempt, pair, path)
+		if err := changed(update, err, "transfer attempt is not eligible for confirmation"); err != nil {
+			return err
+		}
+	} else {
+		var active int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM transfer_attempts
+			WHERE pair_id=? AND relative_path=? AND phase!='confirmed'`, pair, path).Scan(&active); err != nil {
+			return err
+		}
+		if active != 0 {
+			return errors.New("path has an unresolved transfer attempt")
+		}
+	}
 	file := result.Baseline
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO sync_files(pair_id, relative_path, kind, size, sha256, mtime, deleted)
@@ -190,4 +236,9 @@ func applyResult(ctx context.Context, tx *sql.Tx, result ConfirmedResult, finger
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO sync_receipts(queue_id, fingerprint) VALUES (?, ?)", result.QueueID, fingerprint)
 	return err
+}
+
+func sameTransferFile(a, b File) bool {
+	return a.Kind == b.Kind && a.Size == b.Size && a.SHA256 == b.SHA256 &&
+		a.ModTime.Equal(b.ModTime) && a.Deleted == b.Deleted
 }
