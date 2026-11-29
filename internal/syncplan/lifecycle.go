@@ -15,11 +15,12 @@ import (
 )
 
 type PairStatus struct {
-	ID         string        `json:"id"`
-	Desired    state.Desired `json:"desired_state"`
-	Actual     string        `json:"actual_state"`
-	Phase      string        `json:"phase"`
-	Connection string        `json:"connection_state"`
+	ID         string         `json:"id"`
+	Desired    state.Desired  `json:"desired_state"`
+	Actual     string         `json:"actual_state"`
+	Phase      string         `json:"phase"`
+	Connection string         `json:"connection_state"`
+	Startup    config.Startup `json:"startup_mode"`
 }
 
 type PairManager struct {
@@ -71,6 +72,7 @@ type pairRun struct {
 	loadOptions func() *watchOptions
 	files       *workLimit
 	record      func(state.Event, state.Counters)
+	manual      chan chan error
 }
 
 // admit serializes the start of a job with the accepted stop request.
@@ -131,7 +133,7 @@ func validateWatchSettings(settings config.Sync, performance config.Performance)
 }
 
 func newManagedPair(pair config.Pair, desired state.Desired, roots state.PairRoots, settings config.Sync, workers int) *managedPair {
-	p := &managedPair{config: pair, known: roots, status: PairStatus{pair.ID, desired, "stopped", "none", "disconnected"},
+	p := &managedPair{config: pair, known: roots, status: PairStatus{pair.ID, desired, "stopped", "none", "disconnected", pair.Startup},
 		files: newWorkLimit(workers), pending: newChanges(settings)}
 	p.setWatchOptions(pair, settings)
 	return p
@@ -151,6 +153,79 @@ func (m *PairManager) Stop(id string, immediate bool) error {
 	return m.request(id, state.Stopped, immediate)
 }
 
+var ErrUnknownPair = errors.New("unknown pair")
+var ErrPairNotReady = errors.New("pair is not ready for a manual scan")
+
+func (m *PairManager) CheckManualScan(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, err := m.manualPair(id)
+	return err
+}
+
+func (m *PairManager) manualPair(id string) (*pairRun, error) {
+	pair := m.pairs[id]
+	if pair == nil {
+		return nil, ErrUnknownPair
+	}
+	if pair.run == nil || pair.status.Actual != "running" || pair.status.Desired != state.Running ||
+		pair.status.Connection != "connected" || pair.run.draining.Err() != nil {
+		return nil, ErrPairNotReady
+	}
+	return pair.run, nil
+}
+
+// RequestScan queues a full discovery scan in the same scheduler as periodic work.
+func (m *PairManager) RequestScan(id string) (func(context.Context) error, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	run, err := m.manualPair(id)
+	if err != nil {
+		return nil, err
+	}
+	result := make(chan error, 1)
+	select {
+	case run.manual <- result:
+	default:
+		return nil, ErrPairNotReady
+	}
+	return func(ctx context.Context) error {
+		select {
+		case err := <-result:
+			return err
+		case <-run.ctx.Done():
+			select {
+			case err := <-result:
+				return err
+			default:
+				return ErrPairNotReady
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}, nil
+}
+
+// SetStartup changes policy for a future startup without requesting a start or stop.
+func (m *PairManager) SetStartup(id string, base, override config.Startup) error {
+	m.operations.Lock()
+	defer m.operations.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pair := m.pairs[id]
+	if pair == nil {
+		return ErrUnknownPair
+	}
+	if err := m.executor.Store.SetStartupPolicy(m.ctx, id, string(override)); err != nil {
+		return err
+	}
+	if override != "" {
+		base = override
+	}
+	pair.config.Startup, pair.status.Startup = base, base
+	return nil
+}
+
 func (m *PairManager) request(id string, desired state.Desired, immediate bool) error {
 	m.operations.Lock()
 	defer m.operations.Unlock()
@@ -161,7 +236,7 @@ func (m *PairManager) request(id string, desired state.Desired, immediate bool) 
 	}
 	pair := m.pairs[id]
 	if pair == nil {
-		return errors.New("unknown pair")
+		return ErrUnknownPair
 	}
 	if pair.run != nil {
 		pair.run.gate.Lock()
@@ -192,7 +267,7 @@ func (m *PairManager) request(id string, desired state.Desired, immediate bool) 
 func (m *PairManager) launch(pair *managedPair) {
 	ctx, cancel := context.WithCancel(m.ctx)
 	draining, drain := context.WithCancel(ctx)
-	r := &pairRun{ctx: ctx, cancel: cancel, draining: draining, drain: drain, files: pair.files}
+	r := &pairRun{ctx: ctx, cancel: cancel, draining: draining, drain: drain, files: pair.files, manual: make(chan chan error, 1)}
 	r.loadOptions = func() *watchOptions {
 		m.runtimeMu.RLock()
 		defer m.runtimeMu.RUnlock()
@@ -266,7 +341,7 @@ func (m *PairManager) Status(id string) ([]PairStatus, error) {
 		if p := m.pairs[id]; p != nil {
 			return []PairStatus{p.status}, nil
 		}
-		return nil, errors.New("unknown pair")
+		return nil, ErrUnknownPair
 	}
 	all := make([]PairStatus, 0, len(m.order))
 	for _, id := range m.order {

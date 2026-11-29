@@ -115,7 +115,23 @@ func runSync(mode string, args []string, stdout, stderr io.Writer) int {
 		LocalBackup: scan.BackupPolicy{Token: *backup, Cooperative: *cooperative}}
 	if mode == "sync-watch" {
 		source := watchConfigSource{configPath: *configPath, database: path, ledger: ledgerRoot, pairIDs: pairIDs, startup: startup}
-		err := runManagedWatch(ctx, engine, pairs, cfg, startup, controlStdin, source.reload, os.Stdin, stdout, stderr)
+		effective, err := effectiveStartups(ctx, store, pairs)
+		if err != nil {
+			fmt.Fprintln(stderr, withoutPath(err))
+			return 1
+		}
+		reload := func(manager *syncplan.PairManager) (int, error) {
+			next, err := source.load()
+			if err != nil {
+				return 0, err
+			}
+			pairs, err := effectiveStartups(ctx, store, next.Pairs)
+			if err != nil {
+				return 0, err
+			}
+			return next.HistoryRetentionDays, manager.Reload(pairs, next.Sync, next.Performance)
+		}
+		err = runManagedWatch(ctx, engine, effective, cfg, startup, controlStdin, reload, os.Stdin, stdout, stderr)
 		if err != nil {
 			fmt.Fprintln(stderr, withoutPath(err))
 			return 1

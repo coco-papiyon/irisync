@@ -90,4 +90,17 @@ controller conflicts --state-db settings.yaml.state.sqlite3 --pair documents
 
 転送量は確定したファイル内容のサイズを方向別に集計する。再接続後に転送結果を確定した場合も一度だけ加算する。同期待ち件数と初期進捗は現在のキューと進捗を反映する。除外の値は走査で観測した延べ件数なので、同じパスを繰り返し走査すると増える。
 
+## HTTP API
+
+```text
+controller serve --config settings.yaml --ledger /var/lib/irisync/local-transfers
+```
+
+既定では `127.0.0.1:8080` で待ち受ける。外部から接続できるアドレスを `server.http.listen` に指定する場合は、`--tls-cert`、`--tls-key`、`--http-token-file` を指定する。トークンファイルには32文字以上の空白を含まないトークンを1行で保存し、REST と SSE の両方で `Authorization: Bearer` ヘッダーを使う。
+
+- `GET /api/v1/status` と `GET /api/v1/pairs/{id}` で希望状態、実行状態、接続状態、進捗を確認できる。
+- `POST /api/v1/pairs/{id}/start`、`/stop`、`/sync` は `202` と操作の照会先を返す。`/stop` に `{"immediate":true}` を渡すと即時停止する。手動同期は既存の同期スケジューラーに全体走査を要求する。
+- `GET /api/v1/config` で運用設定を確認し、`POST /api/v1/config/reload` で YAML を再読込する。`PUT /api/v1/pairs/{id}/startup` は `{"mode":"restore"}` などで次回起動の方針を更新し、`{"mode":null}` で YAML の指定へ戻す。
+- `GET /api/v1/stream` は SSE の `snapshot` イベントを返す。接続し直すと、その時点の状態と操作を取得できる。
+
 `sync-once` と `sync-watch` はペアの `exclude` を共通に使う。パターンはルートからの相対パスに対し、大文字・小文字を区別して照合する。`*.tmp` はルート直下、`**/*.tmp` はすべての階層が対象。除外ディレクトリの子も除外され、既存の基準を削除扱いにしない。内部退避・転送用の名前、シンボリックリンク、ジャンクションは常に同期対象外となる。

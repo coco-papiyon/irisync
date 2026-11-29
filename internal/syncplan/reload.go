@@ -311,6 +311,7 @@ func (m *PairManager) applyReload(plan reloadPlan, settings config.Sync, perform
 			pair = newManagedPair(item.config, item.desired, item.roots, settings, performance.MaxTransfersPerPair)
 		} else {
 			pair.config = item.config
+			pair.status.Startup = item.config.Startup
 			pair.files.set(performance.MaxTransfersPerPair)
 			pair.setWatchOptions(item.config, settings)
 		}
