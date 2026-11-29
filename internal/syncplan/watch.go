@@ -480,7 +480,22 @@ func runPairWatchLoop(ctx context.Context, control *pairRun, local, agent scan.W
 	var running watchJobMode
 	var flight map[string]window
 	var flightRetries map[string]time.Time
+	var manualNext, manualCurrent chan error
+	if control != nil {
+		control.gate.Lock()
+		control.manualOpen = true
+		control.gate.Unlock()
+	}
 	defer func() {
+		if control != nil {
+			control.closeManualScans()
+		}
+		if manualNext != nil {
+			manualNext <- ErrPairNotReady
+		}
+		if manualCurrent != nil {
+			manualCurrent <- ErrPairNotReady
+		}
 		if !graceful {
 			stopWork()
 		}
@@ -543,8 +558,12 @@ func runPairWatchLoop(ctx context.Context, control *pairRun, local, agent scan.W
 	}
 	for {
 		nextFull := lastFull.Add(pending.settings.FullScanInterval)
-		if fullNow {
+		if fullNow || manualNext != nil {
 			nextFull = time.Now()
+		}
+		var manual <-chan chan error
+		if control != nil && manualNext == nil {
+			manual = control.manual
 		}
 		var tick <-chan time.Time
 		if !active {
@@ -563,6 +582,7 @@ func runPairWatchLoop(ctx context.Context, control *pairRun, local, agent scan.W
 			return nil
 		case <-optionsChanged:
 			refreshOptions()
+		case manualNext = <-manual:
 		case err := <-local.Errors:
 			return errors.Join(scan.ErrWatchRescan, err)
 		case err := <-agent.Errors:
@@ -582,6 +602,10 @@ func runPairWatchLoop(ctx context.Context, control *pairRun, local, agent scan.W
 				pending.restore(flight, flightRetries)
 				pending.saveRetries(result.retries)
 				return err
+			}
+			if manualCurrent != nil {
+				manualCurrent <- result.err
+				manualCurrent = nil
 			}
 			if result.err != nil {
 				pending.restore(flight, flightRetries)
@@ -607,7 +631,7 @@ func runPairWatchLoop(ctx context.Context, control *pairRun, local, agent scan.W
 			refreshOptions()
 			now := time.Now()
 			nextFull = lastFull.Add(pending.settings.FullScanInterval)
-			if fullNow {
+			if fullNow || manualNext != nil {
 				nextFull = now
 			}
 			ready := pending.next()
@@ -616,7 +640,10 @@ func runPairWatchLoop(ctx context.Context, control *pairRun, local, agent scan.W
 				continue
 			}
 			job := watchJob{mode: watchDiscover}
-			if canApply && (lastWasScan || nextFull.After(now)) {
+			if manualNext != nil && (!canApply || !lastWasScan) {
+				manualCurrent, manualNext = manualNext, nil
+				fullNow = false
+			} else if canApply && (lastWasScan || nextFull.After(now)) {
 				job.mode = watchApply
 				job.selected, flight, flightRetries = pending.selectBatch(now)
 			} else {

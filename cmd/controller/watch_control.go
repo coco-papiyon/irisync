@@ -37,16 +37,16 @@ type watchConfigSource struct {
 	startup    bool
 }
 
-func (s watchConfigSource) reload(manager *syncplan.PairManager) (int, error) {
+func (s watchConfigSource) load() (*config.Config, error) {
 	cfg, err := config.Load(s.configPath)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	if _, err := databasePath(s.database, cfg.Pairs); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if _, err := databasePath(filepath.Join(s.ledger, ".irisync-ledger-root"), cfg.Pairs); err != nil {
-		return 0, err
+		return nil, err
 	}
 	pairs := cfg.Pairs
 	if !s.startup {
@@ -58,12 +58,45 @@ func (s watchConfigSource) reload(manager *syncplan.PairManager) (int, error) {
 		for _, id := range s.pairIDs {
 			pair, exists := byID[id]
 			if !exists {
-				return 0, errors.New("reloaded configuration is missing an explicitly selected pair")
+				return nil, errors.New("reloaded configuration is missing an explicitly selected pair")
 			}
 			pairs = append(pairs, pair)
 		}
 	}
-	return cfg.HistoryRetentionDays, manager.Reload(pairs, cfg.Sync, cfg.Performance)
+	cfg.Pairs = pairs
+	return cfg, nil
+}
+
+func effectiveStartups(ctx context.Context, store *state.Store, pairs []config.Pair) ([]config.Pair, error) {
+	policies, err := store.StartupPolicies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	effective := append([]config.Pair(nil), pairs...)
+	for i, pair := range effective {
+		if mode := policies[pair.ID]; mode != "" {
+			effective[i].Startup = config.Startup(mode)
+		}
+	}
+	return effective, nil
+}
+
+func applyStartupRequests(manager *syncplan.PairManager, pairs []config.Pair, startup bool) error {
+	status, err := manager.Status("")
+	if err != nil {
+		return err
+	}
+	for i, pair := range pairs {
+		if !startup || startupRequest(pair.Startup, status[i].Desired) == state.Running {
+			err = manager.Start(pair.ID)
+		} else {
+			err = manager.Stop(pair.ID, false)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func runManagedWatch(ctx context.Context, engine syncplan.Executor, pairs []config.Pair, cfg *config.Config,
@@ -97,28 +130,8 @@ func runManagedWatch(ctx context.Context, engine syncplan.Executor, pairs []conf
 		return err
 	}
 	defer manager.Close()
-	if startup {
-		status, err := manager.Status("")
-		if err != nil {
-			return err
-		}
-		for i, pair := range pairs {
-			request := startupRequest(pair.Startup, status[i].Desired)
-			if request == state.Running {
-				err = manager.Start(pair.ID)
-			} else {
-				err = manager.Stop(pair.ID, false)
-			}
-			if err != nil {
-				return err
-			}
-		}
-	} else {
-		for _, pair := range pairs {
-			if err := manager.Start(pair.ID); err != nil {
-				return err
-			}
-		}
+	if err := applyStartupRequests(manager, pairs, startup); err != nil {
+		return err
 	}
 	if interactive {
 		return controlWatch(ctx, manager, engine.Store, func() error {

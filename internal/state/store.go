@@ -18,7 +18,7 @@ import (
 
 const applicationID = 0x49525359
 const busyTimeout = 5 * time.Second
-const schemaVersion = 5
+const schemaVersion = 6
 
 const schemaV1 = `
 CREATE TABLE pair_runtime_state (
@@ -256,6 +256,11 @@ func migrateSchemas(ctx context.Context, tx *sql.Tx, version int) error {
 	}
 	if version < 5 {
 		if _, err := tx.ExecContext(ctx, schemaV5+"PRAGMA user_version = 5"); err != nil {
+			return err
+		}
+	}
+	if version < 6 {
+		if _, err := tx.ExecContext(ctx, schemaV6+"PRAGMA user_version = 6"); err != nil {
 			return err
 		}
 	}

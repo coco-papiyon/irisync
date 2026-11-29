@@ -189,6 +189,120 @@ func TestInitialSSHFailureDoesNotCountAsReconnect(t *testing.T) {
 	}
 }
 
+func TestManualScanRunsAfterActiveJobAndWaitsForDiscovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	control := testPairRun(ctx)
+	defer control.cancel()
+	control.manual = make(chan chan error, 1)
+	pending := testChanges()
+	pending.settings.FullScanInterval = time.Hour
+	jobs, release := make(chan watchJobMode, 2), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- runPairWatchLoop(ctx, control, scan.Watch{}, scan.Watch{}, scan.Filter{}, pending, watchInitial, nil,
+			func(ctx context.Context, job watchJob) watchResult {
+				jobs <- job.mode
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return watchResult{}
+			})
+	}()
+	readJob := func() watchJobMode {
+		t.Helper()
+		select {
+		case job := <-jobs:
+			return job
+		case <-ctx.Done():
+			t.Fatal("job did not run")
+			return watchInitial
+		}
+	}
+	if job := readJob(); job != watchInitial {
+		t.Fatalf("initial job: %v", job)
+	}
+	result := make(chan error, 1)
+	control.manual <- result
+	select {
+	case <-jobs:
+		t.Fatal("manual scan overlapped active job")
+	case <-time.After(15 * time.Millisecond):
+	}
+	release <- struct{}{}
+	if job := readJob(); job != watchDiscover {
+		t.Fatalf("manual job: %v", job)
+	}
+	select {
+	case <-result:
+		t.Fatal("manual scan completed before discovery returned")
+	default:
+	}
+	release <- struct{}{}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("manual scan never acknowledged")
+	}
+	cancel()
+	<-done
+}
+
+func TestManualScanQueueFailsWhenWatchEnds(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	control := testPairRun(ctx)
+	defer control.cancel()
+	control.manual = make(chan chan error, 1)
+	result := make(chan error, 1)
+	control.manual <- result
+	failures := make(chan error, 1)
+	failures <- remote.ErrDisconnected
+	err := runPairWatchLoop(ctx, control, scan.Watch{}, scan.Watch{Errors: failures}, scan.Filter{}, testChanges(), watchInitial, nil,
+		func(context.Context, watchJob) watchResult {
+			t.Error("started a job after watch failure")
+			return watchResult{}
+		})
+	if !errors.Is(err, remote.ErrDisconnected) {
+		t.Fatalf("watch error: %v", err)
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrPairNotReady) {
+			t.Fatalf("manual scan error: %v", err)
+		}
+	default:
+		t.Fatal("buffered request was left pending")
+	}
+	if control.manualOpen {
+		t.Fatal("ended watch still accepts manual scans")
+	}
+}
+
+func TestManualScanWaitEndsWhenStopStarts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	control := testPairRun(ctx)
+	defer control.cancel()
+	control.manual = make(chan chan error, 1)
+	control.manualOpen = true
+	manager := PairManager{pairs: map[string]*managedPair{
+		"pair": {run: control, status: PairStatus{Actual: "running", Desired: state.Running, Connection: "connected"}},
+	}}
+	wait, err := manager.RequestScan("pair")
+	if err != nil {
+		t.Fatal(err)
+	}
+	control.drain()
+	if err := wait(ctx); !errors.Is(err, ErrPairNotReady) || control.ctx.Err() != nil {
+		t.Fatalf("manual request did not exit before graceful stop completed: %v", err)
+	}
+}
+
 func TestRootReservationsRejectEqualAndNestedDirectories(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

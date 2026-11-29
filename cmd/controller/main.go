@@ -16,6 +16,9 @@ func main() {
 }
 
 func run(args []string, stderr io.Writer) int {
+	if len(args) != 0 && args[0] == "serve" {
+		return runServe(args[1:], os.Stdout, stderr)
+	}
 	if len(args) != 0 && args[0] == "sync-once" {
 		return runSyncOnce(args[1:], os.Stdout, stderr)
 	}
@@ -32,6 +35,7 @@ func run(args []string, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 	flags.Usage = func() {
 		fmt.Fprintln(stderr, "Usage of controller:")
+		fmt.Fprintln(stderr, "  controller serve --config <path> --ledger <directory>")
 		flags.PrintDefaults()
 		fmt.Fprintln(stderr, "  controller scan-remote --config <path> --pair <id>")
 		fmt.Fprintln(stderr, "  controller {history|metrics|conflicts} --state-db <path> [--pair <id>]")
