@@ -162,74 +162,92 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 			}
 		})
 	}
-	t.Run("recover after publication without controller receipt", func(t *testing.T) {
-		const name = "recover"
-		data := []byte("published before disconnect")
-		if err := os.WriteFile(filepath.Join(agent, name), data, 0600); err != nil {
-			t.Fatal(err)
+	for _, viaWatch := range []bool{false, true} {
+		label, name, transferID := "recover after publication without controller receipt", "recover", strings.Repeat("d", 32)
+		if viaWatch {
+			label, name, transferID = "watch restarts with unconfirmed publication", "recover-on-start", strings.Repeat("c", 32)
 		}
-		source, err := scan.Observe(ctx, agent, name)
-		if err != nil || source.File == nil {
-			t.Fatalf("source: %+v %v", source, err)
-		}
-		dest, err := scan.Observe(ctx, local, name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r := remote.TransferRequest{Pair: pair.ID, Root: pair.RemotePath, Path: name, ID: strings.Repeat("d", 32),
-			RootID: dest.RootID, Direction: remote.Download, Expected: *source.File}
-		r.Expected.ModTime = r.Expected.ModTime.Truncate(dest.Precision)
-		id, err := store.Enqueue(ctx, pair.ID, name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		attempt, err := store.Claim(ctx, id, time.Now())
-		if err != nil {
-			t.Fatal(err)
-		}
-		temp, proof := r.Names()
-		record := state.TransferAttempt{ID: r.ID, QueueID: id, Attempt: attempt, PairID: pair.ID, Path: name,
-			Details: state.TransferDetails{RootIdentity: dest.RootID, SourceRootIdentity: source.RootID,
-				Direction: string(r.Direction), Source: stateFile(*source.File), Expected: stateFile(r.Expected),
-				TemporaryName: temp, RecoveryName: proof}}
-		if err := store.BeginTransfer(ctx, record); err != nil {
-			t.Fatal(err)
-		}
-		staged, err := (remote.Receiver{Root: local, Ledger: localLedger}).Stage(ctx, r, func(w io.Writer) error {
-			_, err := w.Write(data)
-			return err
+		t.Run(label, func(t *testing.T) {
+			data := []byte("published before disconnect")
+			if err := os.WriteFile(filepath.Join(agent, name), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			source, err := scan.Observe(ctx, agent, name)
+			if err != nil || source.File == nil {
+				t.Fatalf("source: %+v %v", source, err)
+			}
+			dest, err := scan.Observe(ctx, local, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := remote.TransferRequest{Pair: pair.ID, Root: pair.RemotePath, Path: name, ID: transferID,
+				RootID: dest.RootID, Direction: remote.Download, Expected: *source.File}
+			r.Expected.ModTime = r.Expected.ModTime.Truncate(dest.Precision)
+			id, err := store.Enqueue(ctx, pair.ID, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempt, err := store.Claim(ctx, id, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			temp, proof := r.Names()
+			record := state.TransferAttempt{ID: r.ID, QueueID: id, Attempt: attempt, PairID: pair.ID, Path: name,
+				Details: state.TransferDetails{RootIdentity: dest.RootID, SourceRootIdentity: source.RootID,
+					Direction: string(r.Direction), Source: stateFile(*source.File), Expected: stateFile(r.Expected),
+					TemporaryName: temp, RecoveryName: proof}}
+			if err := store.BeginTransfer(ctx, record); err != nil {
+				t.Fatal(err)
+			}
+			staged, err := (remote.Receiver{Root: local, Ledger: localLedger}).Stage(ctx, r, func(w io.Writer) error {
+				_, err := w.Write(data)
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer staged.Close()
+			if err := store.PermitTransfer(ctx, r.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := staged.Publish(ctx); err != nil {
+				t.Fatal(err)
+			}
+			staged.Close()
+			if _, found, err := store.Baseline(ctx, pair.ID, name); err != nil || found {
+				t.Fatalf("pre-recovery baseline: %t %v", found, err)
+			}
+			excluded := pair
+			excluded.Exclude = []string{name}
+			if result, err := e.Recover(ctx, excluded, r.ID); err == nil || result != TransferVerify {
+				t.Fatalf("recovery of excluded path: %s %v", result, err)
+			}
+			if _, found, err := store.Baseline(ctx, pair.ID, name); err != nil || found {
+				t.Fatalf("excluded recovery advanced baseline: %t %v", found, err)
+			}
+			if viaWatch {
+				watchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				defer cancel()
+				var report RunResult
+				err := e.RunWatch(watchCtx, pair, testChanges().settings, func(result RunResult) {
+					report = result
+					cancel()
+				})
+				if err != nil || report.Applied != 1 || report.Unresolved != 0 {
+					t.Fatalf("automatic recovery: %+v %v", report, err)
+				}
+			} else {
+				result, err := e.Recover(ctx, pair, r.ID)
+				if err != nil || result != TransferApplied {
+					t.Fatalf("recover: %s %v", result, err)
+				}
+			}
+			got, found, err := store.Baseline(ctx, pair.ID, name)
+			if err != nil || !found || got.SHA256 != sha256.Sum256(data) {
+				t.Fatalf("recovered baseline: %+v %t %v", got, found, err)
+			}
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer staged.Close()
-		if err := store.PermitTransfer(ctx, r.ID); err != nil {
-			t.Fatal(err)
-		}
-		if err := staged.Publish(ctx); err != nil {
-			t.Fatal(err)
-		}
-		staged.Close()
-		if _, found, err := store.Baseline(ctx, pair.ID, name); err != nil || found {
-			t.Fatalf("pre-recovery baseline: %t %v", found, err)
-		}
-		excluded := pair
-		excluded.Exclude = []string{name}
-		if result, err := e.Recover(ctx, excluded, r.ID); err == nil || result != TransferVerify {
-			t.Fatalf("recovery of excluded path: %s %v", result, err)
-		}
-		if _, found, err := store.Baseline(ctx, pair.ID, name); err != nil || found {
-			t.Fatalf("excluded recovery advanced baseline: %t %v", found, err)
-		}
-		result, err := e.Recover(ctx, pair, r.ID)
-		if err != nil || result != TransferApplied {
-			t.Fatalf("recover: %s %v", result, err)
-		}
-		got, found, err := store.Baseline(ctx, pair.ID, name)
-		if err != nil || !found || got.SHA256 != sha256.Sum256(data) {
-			t.Fatalf("recovered baseline: %+v %t %v", got, found, err)
-		}
-	})
+	}
 	t.Run("replace and delete in both directions", func(t *testing.T) {
 		for _, side := range []struct{ root, name string }{{local, "upload"}, {agent, "download"}} {
 			if err := os.WriteFile(filepath.Join(side.root, side.name), []byte("updated "+side.name), 0600); err != nil {

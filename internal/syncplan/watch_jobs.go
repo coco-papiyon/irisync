@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/coco-papiyon/irisync/internal/config"
+	"github.com/coco-papiyon/irisync/internal/remote"
 	"github.com/coco-papiyon/irisync/internal/scan"
 	"github.com/coco-papiyon/irisync/internal/state"
 )
@@ -24,12 +25,15 @@ const (
 type watchJob struct {
 	mode     watchJobMode
 	selected func(string) bool
+	control  *pairRun
+	scanCtx  context.Context
 }
 
 type watchResult struct {
 	report        RunResult
 	discovered    []string
 	allDiscovered bool
+	recheck       bool
 	retries       map[string]time.Time
 	err           error
 }
@@ -45,12 +49,16 @@ func actionable(d Decision) bool {
 
 func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Filter, job watchJob, settings config.Sync, workers int) watchResult {
 	var result watchResult
-	local, err := scan.ScanFiltered(ctx, pair.LocalPath, filter)
+	scanCtx := ctx
+	if job.scanCtx != nil {
+		scanCtx = job.scanCtx
+	}
+	local, err := scan.ScanFiltered(scanCtx, pair.LocalPath, filter)
 	if err != nil {
 		result.err = err
 		return result
 	}
-	agent, err := inventoryAgent(ctx, pair)
+	agent, err := inventoryAgent(scanCtx, pair)
 	if err != nil {
 		result.err = err
 		return result
@@ -77,12 +85,24 @@ func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Fi
 			}
 		}
 	}
-	plan, err := Plan(ctx, e.Store, pair, local, agent)
+	if job.control != nil && (job.mode == watchRestore || job.mode == watchDiscover) && result.report.Unresolved == 0 {
+		if job.mode == watchRestore {
+			if err := e.Store.ResetWatchClaims(scanCtx, pair.ID); err != nil {
+				result.err = err
+				return result
+			}
+		}
+		result.report, result.err = e.verifyWatchTransfers(ctx, pair, filter, job.control)
+		if result.err != nil {
+			return result
+		}
+	}
+	plan, err := Plan(scanCtx, e.Store, pair, local, agent)
 	if err != nil {
 		result.err = err
 		return result
 	}
-	queue, err := e.Store.Queue(ctx, pair.ID)
+	queue, err := e.Store.Queue(scanCtx, pair.ID)
 	if err != nil {
 		result.err = err
 		return result
@@ -107,21 +127,21 @@ func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Fi
 	var generation int64
 	needsCheckpoint := job.mode == watchInitial
 	if job.mode == watchRestore {
-		_, found, err := e.Store.Progress(ctx, pair.ID)
+		saved, err := e.Store.Pair(scanCtx, pair.ID)
 		if err != nil {
 			result.err = err
 			return result
 		}
-		needsCheckpoint = !found
+		needsCheckpoint = saved.InitialSyncCompletedAt == nil
 	}
 	if needsCheckpoint {
-		generation, err = e.Store.StartScan(ctx, pair.ID)
+		generation, err = e.Store.StartScan(scanCtx, pair.ID)
 		if err != nil {
 			result.err = err
 			return result
 		}
 		count := int64(len(local.Files) + len(agent.Files))
-		if err := e.Store.SaveScanProgress(ctx, pair.ID, generation, count, &count, nil); err != nil {
+		if err := e.Store.SaveScanProgress(scanCtx, pair.ID, generation, count, &count, nil); err != nil {
 			result.err = err
 			return result
 		}
@@ -143,19 +163,19 @@ func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Fi
 			}
 			result.discovered = append(result.discovered, d.Path)
 		}
-		if job.mode == watchDiscover && unchanged && len(queue) == 0 && result.report.Unresolved == 0 {
-			progress, found, err := e.Store.Progress(ctx, pair.ID)
+		if unchanged && len(queue) == 0 && result.report.Unresolved == 0 {
+			progress, found, err := e.Store.Progress(scanCtx, pair.ID)
 			if err != nil {
 				result.err = err
 				return result
 			}
-			cleanup, err := e.Store.PendingTransfers(ctx, pair.ID)
+			cleanup, err := e.Store.PendingTransfers(scanCtx, pair.ID)
 			if err != nil {
 				result.err = err
 				return result
 			}
 			if found && len(cleanup) == 0 {
-				result.err = e.Store.CompleteInitialSync(ctx, pair.ID, progress.Generation, time.Now())
+				result.err = e.Store.CompleteInitialSync(scanCtx, pair.ID, progress.Generation, time.Now())
 			}
 		}
 		return result
@@ -214,11 +234,30 @@ func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Fi
 		jobs = jobs[:maxFilesPerTurn]
 		result.report.Unresolved++
 	}
+	if job.control != nil && job.mode == watchInitial {
+		job.control.update("running", "initial_syncing", "connected")
+	}
 	var mu sync.Mutex
-	runFileJobs(ctx, workers, jobs, func(work fileJob) {
-		outcome, retryAt, err := e.watchFile(ctx, pair, work, settings.RetryInterval)
+	var disconnect error
+	fileCtx, cancelFiles := context.WithCancel(ctx)
+	defer cancelFiles()
+	dispatchCtx, stopDispatch := context.WithCancel(fileCtx)
+	defer stopDispatch()
+	if job.control != nil {
+		stopDraining := context.AfterFunc(job.control.draining, stopDispatch)
+		defer stopDraining()
+	}
+	runFileJobs(dispatchCtx, workers, jobs, func(work fileJob) {
+		if !job.control.admit() {
+			return
+		}
+		outcome, retryAt, err := e.watchFile(fileCtx, pair, work, settings.RetryInterval, job.control)
 		mu.Lock()
 		defer mu.Unlock()
+		if job.control != nil && sshInterrupted(err) {
+			disconnect = errors.Join(disconnect, err)
+			cancelFiles()
+		}
 		if !retryAt.IsZero() {
 			result.retries[work.decision.Path] = retryAt
 		}
@@ -231,8 +270,15 @@ func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Fi
 			result.err = errors.Join(result.err, err)
 		}
 	})
+	if disconnect != nil {
+		result.err = disconnect
+		return result
+	}
 	if ctx.Err() != nil {
 		result.err = ctx.Err()
+		return result
+	}
+	if job.control != nil && job.control.draining.Err() != nil {
 		return result
 	}
 	if generation > 0 && result.err == nil && result.report.Unresolved == 0 {
@@ -251,6 +297,40 @@ func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Fi
 		}
 	}
 	return result
+}
+
+func (e Executor) verifyWatchTransfers(ctx context.Context, pair config.Pair, filter scan.Filter, control *pairRun) (RunResult, error) {
+	var result RunResult
+	pending, err := e.Store.PendingTransfers(ctx, pair.ID)
+	if err != nil {
+		return result, err
+	}
+	for _, attempt := range pending {
+		if filter.Excludes(attempt.Path) {
+			continue
+		}
+		if !control.admit() {
+			break
+		}
+		src, dst := e.localRootID, e.agentRootID
+		if remote.Direction(attempt.Details.Direction) == remote.Download {
+			src, dst = dst, src
+		}
+		if attempt.Details.SourceRootIdentity != src || attempt.Details.RootIdentity != dst {
+			result.Unresolved++
+			continue
+		}
+		outcome, err := e.Recover(ctx, pair, attempt.ID)
+		if sshInterrupted(err) || ctx.Err() != nil {
+			return result, errors.Join(ctx.Err(), err)
+		}
+		if err != nil || outcome == TransferVerify {
+			result.Unresolved++
+		} else if outcome == TransferApplied && attempt.Phase != "confirmed" {
+			result.Applied++
+		}
+	}
+	return result, nil
 }
 
 func queuedOnlyDecisions(local, agent scan.Inventory, queue map[string]state.QueueItem, plan []Decision) ([]Decision, error) {
@@ -312,7 +392,7 @@ send:
 	workers.Wait()
 }
 
-func (e Executor) watchFile(ctx context.Context, pair config.Pair, job fileJob, retry time.Duration) (TransferOutcome, time.Time, error) {
+func (e Executor) watchFile(ctx context.Context, pair config.Pair, job fileJob, retry time.Duration, control *pairRun) (TransferOutcome, time.Time, error) {
 	d := job.decision
 	var prior *state.File
 	current, found, err := e.Store.Baseline(ctx, pair.ID, d.Path)
@@ -322,14 +402,7 @@ func (e Executor) watchFile(ctx context.Context, pair config.Pair, job fileJob, 
 	if found {
 		prior = &current
 	}
-	id := job.queue.ID
-	if id == 0 {
-		id, err = e.Store.EnsureQueued(ctx, pair.ID, d.Path)
-		if err != nil {
-			return "", time.Time{}, err
-		}
-	}
-	attempt, err := e.Store.Claim(ctx, id, time.Now())
+	id, attempt, err := e.claimWatchFile(ctx, pair.ID, job, control)
 	if err != nil {
 		if errors.Is(err, state.ErrQueueNotReady) {
 			return TransferReobserve, time.Time{}, nil
@@ -359,4 +432,24 @@ func (e Executor) watchFile(ctx context.Context, pair config.Pair, job fileJob, 
 		at = time.Time{}
 	}
 	return outcome, at, errors.Join(err, queueErr)
+}
+
+func (e Executor) claimWatchFile(ctx context.Context, pairID string, job fileJob, control *pairRun) (int64, int64, error) {
+	if control != nil {
+		control.gate.Lock()
+		defer control.gate.Unlock()
+		if control.draining.Err() != nil {
+			return 0, 0, state.ErrQueueNotReady
+		}
+	}
+	id := job.queue.ID
+	if id == 0 {
+		var err error
+		id, err = e.Store.EnsureQueued(ctx, pairID, job.decision.Path)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	attempt, err := e.Store.Claim(ctx, id, time.Now())
+	return id, attempt, err
 }

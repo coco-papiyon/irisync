@@ -22,20 +22,21 @@ var (
 	ErrConnection   = errors.New("SSH connection or agent startup failed")
 	ErrIncompatible = errors.New("incompatible agent version or scan feature")
 	ErrProtocol     = errors.New("invalid agent protocol message")
-	ErrDisconnected = errors.New("SSH session disconnected before scan completion")
+	ErrDisconnected = errors.New("SSH session disconnected")
 	ErrScan         = errors.New("remote scan failed")
 	ErrScanTooLarge = errors.New("remote scan exceeded the response size limit")
 )
 
 type message struct {
-	Type     string           `json:"type"`
-	Version  int              `json:"version,omitempty"`
-	Features []string         `json:"features,omitempty"`
-	Root     string           `json:"root,omitempty"`
-	File     *scanFile        `json:"file,omitempty"`
-	Issue    *scanIssue       `json:"issue,omitempty"`
-	Code     string           `json:"code,omitempty"`
-	Transfer *transferControl `json:"transfer,omitempty"`
+	Type     string             `json:"type"`
+	Version  int                `json:"version,omitempty"`
+	Features []string           `json:"features,omitempty"`
+	Root     string             `json:"root,omitempty"`
+	File     *scanFile          `json:"file,omitempty"`
+	Issue    *scanIssue         `json:"issue,omitempty"`
+	Code     string             `json:"code,omitempty"`
+	Transfer *transferControl   `json:"transfer,omitempty"`
+	Identity *scan.RootIdentity `json:"identity,omitempty"`
 }
 
 type scanFile struct {
@@ -62,6 +63,9 @@ func compatible(m message) bool {
 
 func (m message) validShape() bool {
 	negotiation := m.Version != 0 || len(m.Features) != 0
+	if m.Identity != nil && (m.Type != "watch-ready" || !m.Identity.Valid(m.Root)) {
+		return false
+	}
 	if m.Type == "transfer" {
 		return !negotiation && m.Root == "" && m.File == nil && m.Issue == nil && m.Code == "" &&
 			m.Transfer != nil && m.Transfer.Step != "" && m.Transfer.ID != ""

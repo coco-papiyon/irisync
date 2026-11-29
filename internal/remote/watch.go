@@ -11,16 +11,30 @@ import (
 )
 
 const watchFeature = "watch-changes-v1"
+const watchIdentityFeature = "watch-root-identity-v1"
 
 var ErrWatchUnavailable = errors.New("agent does not support filesystem monitoring")
 
 func Watch(ctx context.Context, pair config.Pair, request TransferRequest) (scan.Watch, error) {
+	return watch(ctx, pair, request, watchFeature)
+}
+
+func WatchWithIdentity(ctx context.Context, pair config.Pair, request TransferRequest) (scan.Watch, error) {
+	return watch(ctx, pair, request, watchIdentityFeature)
+}
+
+func watch(ctx context.Context, pair config.Pair, request TransferRequest, feature string) (scan.Watch, error) {
 	args := append([]string{"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"}, sshArgs(pair.SSH)...)
-	s, err := openAgentCommand(ctx, watchFeature, "ssh", args...)
+	s, err := openAgentCommand(ctx, feature, "ssh", args...)
 	if err != nil {
 		return scan.Watch{}, err
 	}
-	return startWatch(ctx, s, request)
+	w, err := startWatch(ctx, s, request)
+	if err == nil && feature == watchIdentityFeature && !w.Identity.Valid(w.RootID) {
+		s.Close()
+		return scan.Watch{}, ErrProtocol
+	}
+	return w, err
 }
 
 func startWatch(ctx context.Context, s *TransferSession, request TransferRequest) (scan.Watch, error) {
@@ -29,13 +43,20 @@ func startWatch(ctx context.Context, s *TransferSession, request TransferRequest
 		return scan.Watch{}, ErrProtocol
 	}
 	var rootID string
+	var identity scan.RootIdentity
 	err := phase(ctx, s.cancel, scanTimeout, func() error {
 		if err := sendControl(s.in, "watch", request.ID, &request, nil); err != nil {
-			return err
+			if errors.Is(err, ErrProtocol) {
+				return err
+			}
+			return ErrDisconnected
 		}
 		msg, _, err := readMessage(s.out)
 		if err != nil {
-			return err
+			if errors.Is(err, ErrProtocol) {
+				return err
+			}
+			return ErrDisconnected
 		}
 		if msg.Type == "failure" && msg.Code == "watch-rescan" {
 			return scan.ErrWatchRescan
@@ -47,6 +68,9 @@ func startWatch(ctx context.Context, s *TransferSession, request TransferRequest
 			return ErrProtocol
 		}
 		rootID = msg.Root
+		if msg.Identity != nil {
+			identity = *msg.Identity
+		}
 		return nil
 	})
 	if err != nil {
@@ -65,6 +89,9 @@ func startWatch(ctx context.Context, s *TransferSession, request TransferRequest
 				return
 			}
 			if err != nil {
+				if !errors.Is(err, ErrProtocol) {
+					err = ErrDisconnected
+				}
 				failures <- errors.Join(scan.ErrWatchRescan, err)
 				return
 			}
@@ -90,10 +117,10 @@ func startWatch(ctx context.Context, s *TransferSession, request TransferRequest
 			}
 		}
 	}()
-	return scan.Watch{Events: events, Errors: failures, RootID: rootID}, nil
+	return scan.Watch{Events: events, Errors: failures, RootID: rootID, Identity: identity}, nil
 }
 
-func serveWatch(ctx context.Context, in io.ReadCloser, out io.Writer, policy TransferPolicy) error {
+func serveWatch(ctx context.Context, in io.ReadCloser, out io.Writer, policy TransferPolicy, identify bool) error {
 	m, _, err := readMessage(in)
 	if err != nil {
 		return err
@@ -123,7 +150,15 @@ func serveWatch(ctx context.Context, in io.ReadCloser, out io.Writer, policy Tra
 	if err != nil {
 		return writeMessage(out, message{Type: "failure", Code: "watch-rescan"})
 	}
-	if err := writeMessage(out, message{Type: "watch-ready", Root: watcher.RootID}); err != nil {
+	ready := message{Type: "watch-ready", Root: watcher.RootID}
+	if identify {
+		identity, err := scan.IdentifyRoot(rule.Root, watcher.RootID)
+		if err != nil {
+			return writeMessage(out, message{Type: "failure", Code: "watch-denied"})
+		}
+		ready.Identity = &identity
+	}
+	if err := writeMessage(out, ready); err != nil {
 		return err
 	}
 	for {

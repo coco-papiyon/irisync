@@ -119,7 +119,7 @@ func (s *Store) FinishUnchanged(ctx context.Context, id, attempt int64) error {
 func (s *Store) ResetWatchClaims(ctx context.Context, pairID string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE sync_queue SET status=CASE WHEN EXISTS(
 		SELECT 1 FROM transfer_attempts WHERE queue_id=sync_queue.id AND phase!='confirmed'
-	) THEN 'needs_verification' ELSE 'waiting' END WHERE pair_id=? AND status='running'`, pairID)
+	) THEN 'needs_verification' ELSE 'waiting' END WHERE pair_id=? AND status IN ('running', 'needs_verification')`, pairID)
 	return err
 }
 

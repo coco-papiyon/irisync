@@ -44,6 +44,10 @@ func validateWindowsVolume(volume string) error {
 }
 
 func openRoot(absolute string) (*os.File, error) {
+	return openRootWithAccess(absolute, windows.FILE_GENERIC_READ)
+}
+
+func openRootWithAccess(absolute string, accessForRoot uint32) (*os.File, error) {
 	volume := filepath.VolumeName(absolute)
 	if volume == "" || !filepath.IsAbs(absolute) {
 		return nil, errors.New("expected an absolute drive or UNC path")
@@ -61,7 +65,7 @@ func openRoot(absolute string) (*os.File, error) {
 	relative := strings.TrimPrefix(absolute[len(volume):], "\\")
 	access := uint32(windows.FILE_READ_ATTRIBUTES | windows.FILE_TRAVERSE | windows.SYNCHRONIZE)
 	if relative == "" {
-		access = windows.FILE_GENERIC_READ
+		access = accessForRoot
 	}
 	handle, err := windows.CreateFile(name, access,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
@@ -79,7 +83,7 @@ func openRoot(absolute string) (*os.File, error) {
 	if err := ValidateRelativePath(filepath.ToSlash(relative)); err != nil {
 		return nil, err
 	}
-	return openWindowsEntry(handle, relative, true)
+	return openWindowsEntryWithAccess(handle, relative, true, accessForRoot)
 }
 
 func openRelative(root *os.File, relative string) (*os.File, error) {
@@ -87,6 +91,10 @@ func openRelative(root *os.File, relative string) (*os.File, error) {
 }
 
 func openWindowsEntry(root windows.Handle, relative string, directory bool) (*os.File, error) {
+	return openWindowsEntryWithAccess(root, relative, directory, windows.FILE_GENERIC_READ)
+}
+
+func openWindowsEntryWithAccess(root windows.Handle, relative string, directory bool, access uint32) (*os.File, error) {
 	name, err := windows.NewNTUnicodeString(relative)
 	if err != nil {
 		return nil, err
@@ -105,7 +113,7 @@ func openWindowsEntry(root windows.Handle, relative string, directory bool) (*os
 	var handle windows.Handle
 	var status windows.IO_STATUS_BLOCK
 	// Omitting FILE_SHARE_DELETE pins the opened entry while it is being used.
-	err = windows.NtCreateFile(&handle, windows.FILE_GENERIC_READ, &attr, &status, nil, 0,
+	err = windows.NtCreateFile(&handle, access, &attr, &status, nil, 0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, options, 0, 0)
 	if err != nil {
 		if errors.Is(err, windows.STATUS_REPARSE_POINT_ENCOUNTERED) {

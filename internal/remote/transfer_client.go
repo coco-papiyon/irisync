@@ -17,11 +17,17 @@ func (s *TransferSession) Inventory(ctx context.Context, r TransferRequest) (inv
 	}
 	err = s.run(ctx, func() error {
 		if err := sendControl(s.in, "inventory", r.ID, &r, nil); err != nil {
-			return err
+			if errors.Is(err, ErrProtocol) {
+				return err
+			}
+			return ErrDisconnected
 		}
 		first, _, err := readMessage(s.out)
 		if err != nil {
-			return err
+			if errors.Is(err, ErrProtocol) {
+				return err
+			}
+			return ErrDisconnected
 		}
 		if first.Type != "inventory-root" {
 			return ErrProtocol

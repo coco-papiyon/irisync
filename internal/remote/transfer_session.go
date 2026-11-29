@@ -88,7 +88,7 @@ func openAgentCommand(ctx context.Context, feature, executable string, args ...s
 			return ErrIncompatible
 		}
 		if !slices.Contains(reply.Features, feature) {
-			if feature == watchFeature {
+			if feature == watchFeature || feature == watchIdentityFeature {
 				return ErrWatchUnavailable
 			}
 			return ErrTransferUnavailable

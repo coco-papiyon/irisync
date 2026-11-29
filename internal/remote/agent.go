@@ -51,8 +51,12 @@ func serveWithPolicy(ctx context.Context, in io.ReadCloser, out io.WriteCloser, 
 	}
 	reply := hello()
 	watchMode := len(policy) > 0 && slices.Contains(initial.Features, watchFeature)
+	identityMode := len(policy) > 0 && slices.Contains(initial.Features, watchIdentityFeature)
 	if watchMode {
 		reply.Features = append(reply.Features, watchFeature)
+	}
+	if identityMode {
+		reply.Features = append(reply.Features, watchIdentityFeature)
 	}
 	transferMode := len(policy) > 0 && slices.Contains(initial.Features, transferFeature)
 	if transferMode {
@@ -61,8 +65,8 @@ func serveWithPolicy(ctx context.Context, in io.ReadCloser, out io.WriteCloser, 
 	if err := writeMessage(out, reply); err != nil {
 		return err
 	}
-	if watchMode {
-		return serveWatch(ctx, in, out, policy)
+	if watchMode || identityMode {
+		return serveWatch(ctx, in, out, policy, identityMode)
 	}
 	if transferMode {
 		return serveTransfer(ctx, in, out, policy)
