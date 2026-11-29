@@ -4,7 +4,12 @@ import { APIError, request } from './api'
 import type { Action, Operation, Snapshot } from './api'
 
 type Connection = 'loading' | 'online' | 'offline' | 'auth'
-type Notice = { action: Action; state: 'sending' | Operation['state'] | 'expired' | 'unknown'; code?: string }
+type Notice = {
+  action: Action
+  state: 'sending' | Operation['state'] | 'expired' | 'unknown'
+  operationID?: string
+  code?: string
+}
 
 function delay(ms: number, signal: AbortSignal) {
   return new Promise<void>(resolve => {
@@ -53,7 +58,11 @@ export function useDashboard() {
     active.abort()
     snapshot.value = null
     selectedID.value = ''
-    notices.value.clear()
+    for (const actions of notices.value.values()) {
+      for (const [action, notice] of actions) {
+        if (!pending(notice.state)) actions.delete(action)
+      }
+    }
     connection.value = 'auth'
   }
 
@@ -118,8 +127,18 @@ export function useDashboard() {
     token = value
     invalidToken.value = false
     connection.value = snapshot.value ? 'offline' : 'loading'
-    session = new AbortController()
-    void connect(session)
+    const active = new AbortController()
+    session = active
+    void connect(active)
+    for (const [pair, actions] of notices.value) {
+      for (const [action, notice] of actions) {
+        if (notice.operationID) {
+          void follow(pair, action, notice.operationID, actions, active)
+        } else if (notice.state === 'sending') {
+          actions.set(action, { action, state: 'unknown' })
+        }
+      }
+    }
   }
 
   function stop() {
@@ -127,14 +146,7 @@ export function useDashboard() {
   }
 
   function resume(event: PageTransitionEvent) {
-    if (event.persisted && connection.value !== 'auth') {
-      for (const actions of notices.value.values()) {
-        for (const notice of actions.values()) {
-          if (pending(notice.state)) notice.state = 'unknown'
-        }
-      }
-      start(token)
-    }
+    if (event.persisted && connection.value !== 'auth') start(token)
   }
 
   onMounted(() => {
@@ -170,17 +182,10 @@ export function useDashboard() {
     if (!active || active.signal.aborted || !allowed(pair, action)) return
 
     if (!notices.value.has(pair)) notices.value.set(pair, new Map())
-    const pairNotices = notices.value.get(pair)
-    const isCurrent = () => !active.signal.aborted && notices.value.get(pair) === pairNotices
-
-    function report(state: Notice['state'], code?: string) {
-      if (isCurrent()) pairNotices?.set(action, { action, state, code })
-    }
-
-    report('sending')
+    const actions = notices.value.get(pair)!
+    actions.set(action, { action, state: 'sending' })
     const kind = actionKind(action)
     const body = kind === 'stop' ? JSON.stringify({ immediate: action === 'immediate' }) : undefined
-    let operation: Operation
     try {
       const response = await request('pairs/' + encodeURIComponent(pair) + '/' + kind, token,
         AbortSignal.any([active.signal, AbortSignal.timeout(15_000)]), {
@@ -189,36 +194,56 @@ export function useDashboard() {
           body,
         })
       if (response.status !== 202) throw new Error('Unexpected operation response')
-      operation = await response.json()
+      const operation: Operation = await response.json()
+      if (active.signal.aborted || notices.value.get(pair) !== actions) return
+      actions.set(action, operationNotice(action, operation))
+      if (pending(operation.state)) void follow(pair, action, operation.id, actions, active)
     } catch (error) {
-      if (error instanceof APIError && error.status === 401) requireToken(active)
-      else if (error instanceof APIError) report('failed', error.code)
-      else report('unknown')
-      return
+      if (active.signal.aborted || notices.value.get(pair) !== actions) return
+      if (error instanceof APIError && error.status === 401) {
+        actions.delete(action)
+        requireToken(active)
+      } else {
+        actions.set(action, error instanceof APIError
+          ? { action, state: 'failed', code: error.code }
+          : { action, state: 'unknown' })
+      }
     }
+  }
 
+  function operationNotice(action: Action, operation: Operation): Notice {
+    return { action, state: operation.state, code: operation.error?.code,
+      operationID: pending(operation.state) ? operation.id : undefined }
+  }
+
+  async function follow(pair: string, action: Action, id: string, actions: Map<Action, Notice>, active: AbortController) {
+    const isCurrent = () => !active.signal.aborted && notices.value.get(pair) === actions
+    const latest = () => snapshot.value?.operations.find(item => item.id === id)
     while (isCurrent()) {
-      report(operation.state, operation.error?.code)
-      if (!pending(operation.state)) return
       await delay(750, active.signal)
       if (!isCurrent()) return
-      const latest = snapshot.value?.operations.find(item => item.id === operation.id)
-      if (latest && !pending(latest.state)) {
-        report(latest.state, latest.error?.code)
+      const saved = latest()
+      if (saved && !pending(saved.state)) {
+        actions.set(action, operationNotice(action, saved))
         return
       }
       if (connection.value !== 'online') continue
       try {
-        const response = await request('operations/' + encodeURIComponent(operation.id), token,
+        const response = await request('operations/' + encodeURIComponent(id), token,
           AbortSignal.any([active.signal, AbortSignal.timeout(15_000)]))
-        operation = await response.json()
+        const operation: Operation = await response.json()
+        if (!isCurrent()) return
+        actions.set(action, operationNotice(action, operation))
+        if (!pending(operation.state)) return
       } catch (error) {
+        if (!isCurrent()) return
         if (error instanceof APIError && error.status === 401) {
           requireToken(active)
           return
         }
         if (error instanceof APIError && error.status === 404) {
-          report('expired')
+          const saved = latest()
+          actions.set(action, saved && !pending(saved.state) ? operationNotice(action, saved) : { action, state: 'expired' })
           return
         }
       }

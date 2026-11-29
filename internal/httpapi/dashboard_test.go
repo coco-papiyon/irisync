@@ -29,6 +29,7 @@ func TestDashboardIsPublicOnlyWhenEmbeddedAndKeepsAPIAuthorized(t *testing.T) {
 	client, root := server.Client(), server.URL
 	exchange(t, client, http.MethodGet, root+"/api/v1/status", "", nil, http.StatusUnauthorized)
 	exchange(t, client, http.MethodGet, root+"/api/v1/stream", "", nil, http.StatusUnauthorized)
+	exchange(t, client, http.MethodPost, root+"/api/v1/pairs/pair/start", "", nil, http.StatusUnauthorized)
 	exchange(t, client, http.MethodGet, root+"/", "", map[string]string{"Host": "untrusted.example"}, http.StatusForbidden)
 	exchange(t, client, http.MethodGet, root+"/", "", map[string]string{"Origin": "http://untrusted.example"}, http.StatusForbidden)
 	if !dashboardEnabled {
@@ -46,6 +47,7 @@ func TestDashboardIsPublicOnlyWhenEmbeddedAndKeepsAPIAuthorized(t *testing.T) {
 	}
 	for _, entry := range assets {
 		exchange(t, client, http.MethodHead, root+"/assets/"+entry.Name(), "", nil, http.StatusOK)
+		exchange(t, client, http.MethodGet, root+"/assets/"+entry.Name(), "", map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden)
 	}
 	exchange(t, client, http.MethodGet, root+"/assets/missing.js", "", nil, http.StatusNotFound)
 }

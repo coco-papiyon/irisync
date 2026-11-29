@@ -9,6 +9,7 @@ import type { Operation, Pair, Snapshot } from '../src/api'
 const token = randomBytes(32).toString('hex')
 let snapshot: Snapshot
 let authenticated: boolean
+let acceptedToken: string
 let online: boolean
 let actionCount: number
 let forceStop: boolean
@@ -40,7 +41,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(status, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify(value))
   }
-  if (authenticated && req.headers.authorization !== 'Bearer ' + token) {
+  if (authenticated && req.headers.authorization !== 'Bearer ' + acceptedToken) {
     send(401, { error: { code: 'unauthorized' } })
     return
   }
@@ -95,6 +96,7 @@ test.beforeAll(async () => {
 test.beforeEach(() => {
   snapshot = { pairs: [pair('alpha', false), pair('beta', true)], operations: [] }
   authenticated = false
+  acceptedToken = token
   online = true
   actionCount = 0
   lookupCount = 0
@@ -204,4 +206,43 @@ test('uses memory-only bearer auth and replaces stale pairs and expired operatio
   await expect(input).toBeVisible()
   await page.close()
   await expect.poll(() => streams.size).toBe(0)
+})
+
+test('resumes an accepted operation after bearer reauthentication', async ({ page }) => {
+  authenticated = true
+  await page.goto(url)
+  const login = page.getByRole('button', { name: '接続する' })
+  const input = page.getByLabel('アクセストークン')
+  await input.fill(token)
+  await login.click()
+  const start = page.getByRole('button', { name: '開始', exact: true })
+  await start.click()
+  await expect(page.getByText('受付済み')).toBeVisible()
+
+  acceptedToken = randomBytes(32).toString('hex')
+  await expect(input).toBeVisible()
+  await expect(page.getByRole('navigation', { name: '同期ペア' })).toHaveCount(0)
+  await input.fill(acceptedToken)
+  await login.click()
+  await expect(page.getByText('受付済み')).toBeVisible()
+  await expect(start).toBeDisabled()
+  result = { id: '1', kind: 'start', state: 'failed', error: { code: 'operation_canceled' } }
+  await expect(page.getByText(/操作は取り消されました/)).toBeVisible()
+  expect(actionCount).toBe(1)
+})
+
+test('resumes checking an accepted operation when the page returns from the back-forward cache', async ({ page }) => {
+  await page.goto(url)
+  await page.getByRole('button', { name: '開始', exact: true }).click()
+  await expect(page.getByText('受付済み')).toBeVisible()
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+  })
+  snapshot.pairs[0] = pair('alpha', true)
+  result = { id: '1', kind: 'start', state: 'succeeded' }
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+  })
+  await expect(page.getByText('開始 完了')).toBeVisible()
+  expect(actionCount).toBe(1)
 })
