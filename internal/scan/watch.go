@@ -22,9 +22,10 @@ type Change struct {
 }
 
 type Watch struct {
-	Events <-chan Change
-	Errors <-chan error
-	RootID string
+	Events   <-chan Change
+	Errors   <-chan error
+	RootID   string
+	Identity RootIdentity
 }
 
 type watchedTree struct {

@@ -33,12 +33,8 @@ func restorePairs(ctx context.Context, store *state.Store, pairs []config.Pair) 
 		if err != nil {
 			return nil, err
 		}
-		request := state.Stopped
-		if pair.Startup == config.Start || (pair.Startup == config.Restore && saved.Desired == state.Running) {
-			request = state.Running
-		}
 		restored = append(restored, startupPair{
-			ID: pair.ID, Requested: request, Initial: saved, Progress: progress, HasProgress: hasProgress,
+			ID: pair.ID, Requested: startupRequest(pair.Startup, saved.Desired), Initial: saved, Progress: progress, HasProgress: hasProgress,
 		})
 	}
 	if err := store.RecoverInterrupted(ctx); err != nil {

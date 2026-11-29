@@ -3,7 +3,6 @@ package syncplan
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -180,11 +179,13 @@ func minTime(a, b time.Time) time.Time {
 	return b
 }
 
-// RunWatch preserves the single-pair API. The controller uses RunWatchPairs
-// when several explicit pairs share a work limit.
 func (e Executor) RunWatch(ctx context.Context, pair config.Pair, settings config.Sync, report func(RunResult)) error {
-	settings = watchDefaults(settings)
-	return e.runWatchPair(ctx, pair, settings, 1, make(chan struct{}, 1), report)
+	return e.RunWatchPairs(ctx, []config.Pair{pair}, settings, config.Performance{MaxConcurrentPairs: 1, MaxTransfersPerPair: 1},
+		func(_ string, result RunResult) {
+			if report != nil {
+				report(result)
+			}
+		}, nil)
 }
 
 func watchDefaults(settings config.Sync) config.Sync {
@@ -198,58 +199,68 @@ func watchDefaults(settings config.Sync) config.Sync {
 }
 
 func (e Executor) RunWatchPairs(ctx context.Context, pairs []config.Pair, settings config.Sync, performance config.Performance, report func(string, RunResult), stopped func(string, error)) error {
-	if len(pairs) == 0 || performance.MaxConcurrentPairs < 1 || performance.MaxTransfersPerPair < 1 {
-		return errors.New("invalid watch parallelism")
-	}
-	seen := make(map[string]bool, len(pairs))
-	for _, pair := range pairs {
-		if pair.ID == "" || seen[pair.ID] {
-			return errors.New("watch pair IDs must be nonempty and unique")
-		}
-		seen[pair.ID] = true
-	}
-	slots := make(chan struct{}, min(performance.MaxConcurrentPairs, len(pairs)))
-	settings = watchDefaults(settings)
-	results := make(chan error, len(pairs))
 	var callback sync.Mutex
+	manager, err := NewPairManager(ctx, e, pairs, settings, performance, func(id string, result RunResult) {
+		if report != nil {
+			callback.Lock()
+			defer callback.Unlock()
+			report(id, result)
+		}
+	}, func(id string, err error) {
+		if stopped != nil {
+			callback.Lock()
+			defer callback.Unlock()
+			stopped(id, err)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	defer manager.Close()
 	for _, pair := range pairs {
-		go func(pair config.Pair) {
-			err := e.runWatchPair(ctx, pair, settings, performance.MaxTransfersPerPair, slots, func(result RunResult) {
-				if report != nil {
-					callback.Lock()
-					defer callback.Unlock()
-					report(pair.ID, result)
-				}
-			})
-			if err != nil && stopped != nil {
-				callback.Lock()
-				stopped(pair.ID, err)
-				callback.Unlock()
-			}
-			if err != nil {
-				err = fmt.Errorf("pair %q: %w", pair.ID, err)
-			}
-			results <- err
-		}(pair)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err := manager.Start(pair.ID); err != nil {
+			return err
+		}
 	}
-	var failures error
-	for range pairs {
-		failures = errors.Join(failures, <-results)
-	}
-	return failures
+	return manager.Wait()
 }
 
-func (e Executor) runWatchPair(ctx context.Context, pair config.Pair, settings config.Sync, workers int, slots chan struct{}, report func(RunResult)) error {
-	if settings.MinDelay <= 0 || settings.IdleDelay <= 0 || settings.MaxDelay < settings.MinDelay ||
-		settings.FullScanInterval <= 0 || settings.RetryInterval <= 0 {
-		return errors.New("invalid watch timing")
-	}
+func (e Executor) runPair(control *pairRun, pair config.Pair, settings config.Sync, workers int, slots chan struct{}, report func(RunResult)) error {
+	ctx := control.ctx
 	filter, err := scan.NewFilter(pair.Exclude)
 	if err != nil {
 		return err
 	}
 	pending := changes{settings: settings, pending: make(map[string]window), retries: make(map[string]time.Time)}
-	return superviseWatch(ctx, pending, filter, report,
+	initial := watchInitial
+	saved, err := e.Store.Pair(ctx, pair.ID)
+	if err != nil {
+		return err
+	}
+	_, exists, err := e.Store.Progress(ctx, pair.ID)
+	if err != nil {
+		return err
+	}
+	initialComplete := saved.InitialSyncCompletedAt != nil
+	if exists || initialComplete {
+		initial = watchRestore
+	} else {
+		queue, err := e.Store.Queue(ctx, pair.ID)
+		if err != nil {
+			return err
+		}
+		transfers, err := e.Store.PendingTransfers(ctx, pair.ID)
+		if err != nil {
+			return err
+		}
+		if len(queue) != 0 || len(transfers) != 0 {
+			initial = watchRestore
+		}
+	}
+	return supervisePairWatch(ctx, control, initial, pending, filter, report,
 		func(ctx context.Context) (scan.Watch, scan.Watch, error) {
 			local, err := scan.WatchRoot(ctx, pair.LocalPath, filter)
 			if err != nil {
@@ -260,19 +271,40 @@ func (e Executor) runWatchPair(ctx context.Context, pair config.Pair, settings c
 				return scan.Watch{}, scan.Watch{}, err
 			}
 			r.Exclude = pair.Exclude
-			agent, err := remote.Watch(ctx, pair, r)
+			identity, err := scan.IdentifyRoot(pair.LocalPath, local.RootID)
+			if err != nil {
+				return scan.Watch{}, scan.Watch{}, err
+			}
+			local.Identity = identity
+			agent, err := remote.WatchWithIdentity(ctx, pair, r)
 			return local, agent, err
 		},
 		func(ctx context.Context, local, agent string, job watchJob) watchResult {
-			return withPairSlot(ctx, slots, func() watchResult {
+			return withPairSlot(job.scanCtx, slots, func() watchResult {
 				executor := e
 				executor.localRootID, executor.agentRootID = local, agent
-				if job.mode == watchRestore {
-					if err := e.Store.ResetWatchClaims(ctx, pair.ID); err != nil {
-						return watchResult{err: err}
+				phase := "scanning"
+				if job.mode == watchApply {
+					phase = "syncing"
+				} else if !initialComplete {
+					phase = "initial_scanning"
+				}
+				actual := "starting"
+				if initialComplete || job.mode == watchApply {
+					actual = "running"
+				}
+				control.update(actual, phase, "connected")
+				result := executor.watchJob(ctx, pair, filter, job, settings, workers)
+				if result.err == nil && !initialComplete {
+					saved, err := e.Store.Pair(job.scanCtx, pair.ID)
+					if err != nil {
+						result.err = err
+					} else {
+						initialComplete = saved.InitialSyncCompletedAt != nil
+						result.recheck = !initialComplete && job.mode == watchApply && result.report.Applied > 0 && result.report.Unresolved == 0
 					}
 				}
-				return executor.watchJob(ctx, pair, filter, job, settings, workers)
+				return result
 			})
 		})
 }
@@ -293,36 +325,68 @@ func withPairSlot(ctx context.Context, slots chan struct{}, job func() watchResu
 func superviseWatch(ctx context.Context, pending changes, filter scan.Filter, report func(RunResult),
 	open func(context.Context) (scan.Watch, scan.Watch, error),
 	run func(context.Context, string, string, watchJob) watchResult) error {
+	return supervisePairWatch(ctx, nil, watchInitial, pending, filter, report, open, run)
+}
+
+func supervisePairWatch(ctx context.Context, control *pairRun, initial watchJobMode, pending changes, filter scan.Filter, report func(RunResult),
+	open func(context.Context) (scan.Watch, scan.Watch, error),
+	run func(context.Context, string, string, watchJob) watchResult) error {
 	var localID, agentID string
-	initial := watchInitial
+	delay := pending.settings.RetryInterval
+	delayLimit := max(delay, time.Minute)
+	waitCtx := ctx
+	if control != nil {
+		waitCtx = control.draining
+	}
 	for {
 		watchCtx, stop := context.WithCancel(ctx)
+		stopOpening := context.AfterFunc(waitCtx, stop)
 		local, agent, err := open(watchCtx)
+		stopOpening()
 		if err == nil {
 			if local.RootID == "" || agent.RootID == "" || localID != "" && (local.RootID != localID || agent.RootID != agentID) {
 				err = errors.New("synchronization root changed after watch loss")
 			} else {
 				localID, agentID = local.RootID, agent.RootID
-				err = runWatchLoop(watchCtx, local, agent, filter, pending, initial, report, func(ctx context.Context, job watchJob) watchResult {
-					return run(ctx, localID, agentID, job)
-				})
+				if control != nil {
+					err = control.reserve([2]scan.RootIdentity{local.Identity, agent.Identity})
+				}
+				if err == nil {
+					err = runPairWatchLoop(watchCtx, control, local, agent, filter, pending, initial, func(result RunResult) {
+						delay = pending.settings.RetryInterval
+						if control != nil {
+							control.update("running", "watching", "connected")
+						}
+						if report != nil {
+							report(result)
+						}
+					}, func(ctx context.Context, job watchJob) watchResult { return run(ctx, localID, agentID, job) })
+				}
 			}
 		}
 		stop()
-		if ctx.Err() != nil {
+		if waitCtx.Err() != nil {
 			return nil
 		}
-		if !errors.Is(err, scan.ErrWatchOverflow) {
+		overflow := errors.Is(err, scan.ErrWatchOverflow) && localID != ""
+		if !overflow && (control == nil || !sshInterrupted(err)) {
 			return err
 		}
-		if localID == "" {
-			return err
+		if localID != "" {
+			initial = watchRestore
 		}
-		initial = watchRestore
+		wait := pending.settings.RetryInterval
+		if !overflow {
+			control.update("starting", "none", "reconnecting")
+			wait = delay
+			delay = nextReconnectDelay(delay, delayLimit)
+		}
+		timer := time.NewTimer(wait)
 		select {
-		case <-ctx.Done():
+		case <-waitCtx.Done():
+			timer.Stop()
 			return nil
-		case <-time.After(pending.settings.RetryInterval):
+		case <-timer.C:
 		}
 	}
 }
@@ -338,19 +402,32 @@ func watchFailure(w scan.Watch) error {
 
 func runWatchLoop(ctx context.Context, local, agent scan.Watch, filter scan.Filter, pending changes, initial watchJobMode,
 	report func(RunResult), run func(context.Context, watchJob) watchResult) error {
+	return runPairWatchLoop(ctx, nil, local, agent, filter, pending, initial, report, run)
+}
+
+func runPairWatchLoop(ctx context.Context, control *pairRun, local, agent scan.Watch, filter scan.Filter, pending changes, initial watchJobMode,
+	report func(RunResult), run func(context.Context, watchJob) watchResult) error {
 	workCtx, stopWork := context.WithCancel(ctx)
+	var drain <-chan struct{}
+	var graceful bool
+	if control != nil {
+		drain = control.draining.Done()
+	}
 	done := make(chan watchResult, 1)
 	var active bool
 	var running watchJobMode
 	var flight map[string]window
 	var flightRetries map[string]time.Time
 	defer func() {
-		stopWork()
+		if !graceful {
+			stopWork()
+		}
 		if active {
 			result := <-done
 			pending.restore(flight, flightRetries)
 			pending.saveRetries(result.retries)
 		}
+		stopWork()
 	}()
 	watchFault := func() error {
 		if err := watchFailure(local); err != nil {
@@ -367,7 +444,17 @@ func runWatchLoop(ctx context.Context, local, agent scan.Watch, filter scan.Filt
 		}
 		running = job.mode
 		active = true
-		go func() { done <- run(workCtx, job) }()
+		go func() {
+			if control != nil {
+				job.control = control
+				scanCtx, stopScan := context.WithCancel(workCtx)
+				stopDraining := context.AfterFunc(control.draining, stopScan)
+				defer stopDraining()
+				defer stopScan()
+				job.scanCtx = scanCtx
+			}
+			done <- run(workCtx, job)
+		}()
 		return nil
 	}
 	add := func(w scan.Watch, event scan.Change, ok bool) error {
@@ -405,6 +492,9 @@ func runWatchLoop(ctx context.Context, local, agent scan.Watch, filter scan.Filt
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-drain:
+			graceful = true
+			return nil
 		case err := <-local.Errors:
 			return errors.Join(scan.ErrWatchRescan, err)
 		case err := <-agent.Errors:
@@ -436,6 +526,9 @@ func runWatchLoop(ctx context.Context, local, agent scan.Watch, filter scan.Filt
 			pending.saveRetries(result.retries)
 			if running != watchApply {
 				nextFull = time.Now().Add(pending.settings.FullScanInterval)
+			}
+			if result.recheck {
+				nextFull = time.Now()
 			}
 			pending.discover(time.Now(), result.discovered, result.allDiscovered)
 		case <-tick:

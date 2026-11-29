@@ -32,8 +32,12 @@ func runSync(mode string, args []string, stdout, stderr io.Writer) int {
 	backup := flags.String("backup-token", "", "expected local backup identity marker")
 	cooperative := flags.Bool("cooperative-writers", false, "require writer.lock coordination on Linux")
 	var recoverID string
+	var startup, controlStdin bool
 	if mode == "sync-once" {
 		flags.StringVar(&recoverID, "recover", "", "reconcile a specific interrupted transfer")
+	} else {
+		flags.BoolVar(&startup, "startup", false, "apply startup policies to all configured pairs")
+		flags.BoolVar(&controlStdin, "control-stdin", false, "read JSON pair commands from standard input")
 	}
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -41,8 +45,12 @@ func runSync(mode string, args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	if flags.NArg() != 0 || *configPath == "" || len(pairIDs) == 0 || *ledger == "" {
-		fmt.Fprintf(stderr, "%s requires --config, --pair and --ledger\n", mode)
+	if flags.NArg() != 0 || *configPath == "" || *ledger == "" || (!startup && len(pairIDs) == 0) || (startup && len(pairIDs) != 0) {
+		if mode == "sync-watch" {
+			fmt.Fprintln(stderr, "sync-watch requires --config, --ledger and either --pair or --startup")
+		} else {
+			fmt.Fprintln(stderr, "sync-once requires --config, --pair and --ledger")
+		}
 		return 2
 	}
 	cfg, err := config.Load(*configPath)
@@ -69,7 +77,9 @@ func runSync(mode string, args []string, stdout, stderr io.Writer) int {
 		seen[id] = true
 		pairs = append(pairs, pair)
 	}
-	pair := pairs[0]
+	if startup {
+		pairs = cfg.Pairs
+	}
 	if *dbPath == "" {
 		*dbPath = *configPath + ".state.sqlite3"
 	}
@@ -93,21 +103,14 @@ func runSync(mode string, args []string, stdout, stderr io.Writer) int {
 	engine := syncplan.Executor{Store: store, LocalLedger: *ledger,
 		LocalBackup: scan.BackupPolicy{Token: *backup, Cooperative: *cooperative}}
 	if mode == "sync-watch" {
-		err := engine.RunWatchPairs(ctx, pairs, cfg.Sync, cfg.Performance, func(id string, result syncplan.RunResult) {
-			if len(pairs) == 1 {
-				fmt.Fprintf(stdout, "applied=%d unresolved=%d\n", result.Applied, result.Unresolved)
-			} else {
-				fmt.Fprintf(stdout, "pair=%q applied=%d unresolved=%d\n", id, result.Applied, result.Unresolved)
-			}
-		}, func(id string, err error) {
-			fmt.Fprintf(stderr, "pair %q stopped: %s\n", id, withoutPath(err))
-		})
+		err := runManagedWatch(ctx, engine, pairs, cfg, startup, controlStdin, os.Stdin, stdout, stderr)
 		if err != nil {
 			fmt.Fprintln(stderr, withoutPath(err))
 			return 1
 		}
 		return 0
 	}
+	pair := pairs[0]
 	if recoverID != "" {
 		outcome, err := engine.Recover(ctx, pair, recoverID)
 		fmt.Fprintln(stdout, outcome)

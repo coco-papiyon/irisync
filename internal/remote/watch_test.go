@@ -32,7 +32,7 @@ func TestWatchAgentAuthorizationAndDisconnect(t *testing.T) {
 	}
 	connect := func() *TransferSession {
 		t.Helper()
-		s, err := openAgentCommand(ctx, watchFeature, exe, "--remote-fixture", "configured-agent")
+		s, err := openAgentCommand(ctx, watchIdentityFeature, exe, "--remote-fixture", "configured-agent")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -48,6 +48,10 @@ func TestWatchAgentAuthorizationAndDisconnect(t *testing.T) {
 	w, err := startWatch(ctx, s, request)
 	if err != nil {
 		t.Fatal(err)
+	}
+	localIdentity, err := scan.IdentifyRoot(root, w.RootID)
+	if err != nil || !w.Identity.Valid(w.RootID) || w.Identity.Host != localIdentity.Host {
+		t.Fatalf("invalid agent root identity: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "added"), nil, 0600); err != nil {
 		t.Fatal(err)
@@ -68,7 +72,7 @@ func TestWatchAgentAuthorizationAndDisconnect(t *testing.T) {
 	}
 	select {
 	case err := <-w.Errors:
-		if !errors.Is(err, scan.ErrWatchRescan) {
+		if !errors.Is(err, scan.ErrWatchRescan) || !errors.Is(err, ErrDisconnected) {
 			t.Fatalf("disconnect: %v", err)
 		}
 	case <-ctx.Done():

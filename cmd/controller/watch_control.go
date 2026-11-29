@@ -1,0 +1,160 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+
+	"github.com/coco-papiyon/irisync/internal/config"
+	"github.com/coco-papiyon/irisync/internal/state"
+	"github.com/coco-papiyon/irisync/internal/syncplan"
+)
+
+type pairCommand struct {
+	Action string `json:"action"`
+	Pair   string `json:"pair"`
+}
+
+type pairReply struct {
+	Accepted bool                  `json:"accepted"`
+	Status   []syncplan.PairStatus `json:"status,omitempty"`
+	Error    string                `json:"error,omitempty"`
+}
+
+func runManagedWatch(ctx context.Context, engine syncplan.Executor, pairs []config.Pair, cfg *config.Config,
+	startup, interactive bool, input io.Reader, stdout, stderr io.Writer) error {
+	var output sync.Mutex
+	reportTo := stdout
+	if interactive {
+		reportTo = stderr
+	}
+	manager, err := syncplan.NewPairManager(ctx, engine, pairs, cfg.Sync, cfg.Performance, func(id string, result syncplan.RunResult) {
+		output.Lock()
+		defer output.Unlock()
+		if len(pairs) == 1 && !interactive {
+			fmt.Fprintf(reportTo, "applied=%d unresolved=%d\n", result.Applied, result.Unresolved)
+		} else {
+			fmt.Fprintf(reportTo, "pair=%q applied=%d unresolved=%d\n", id, result.Applied, result.Unresolved)
+		}
+	}, func(id string, err error) {
+		output.Lock()
+		defer output.Unlock()
+		fmt.Fprintf(stderr, "pair %q stopped: %s\n", id, withoutPath(err))
+	})
+	if err != nil {
+		return err
+	}
+	defer manager.Close()
+	if startup {
+		status, err := manager.Status("")
+		if err != nil {
+			return err
+		}
+		for i, pair := range pairs {
+			request := startupRequest(pair.Startup, status[i].Desired)
+			if request == state.Running {
+				err = manager.Start(pair.ID)
+			} else {
+				err = manager.Stop(pair.ID, false)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	} else {
+		for _, pair := range pairs {
+			if err := manager.Start(pair.ID); err != nil {
+				return err
+			}
+		}
+	}
+	if interactive {
+		return controlWatch(ctx, manager, input, stdout)
+	}
+	return manager.Wait()
+}
+
+func startupRequest(policy config.Startup, saved state.Desired) state.Desired {
+	if policy == config.Start || (policy == config.Restore && saved == state.Running) {
+		return state.Running
+	}
+	return state.Stopped
+}
+
+func controlWatch(ctx context.Context, manager *syncplan.PairManager, input io.Reader, output io.Writer) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type lineResult struct {
+		line string
+		err  error
+	}
+	lines := make(chan lineResult)
+	go func() {
+		defer close(lines)
+		scanner := bufio.NewScanner(input)
+		for scanner.Scan() {
+			select {
+			case lines <- lineResult{line: scanner.Text()}:
+			case <-ctx.Done():
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			select {
+			case lines <- lineResult{err: err}:
+			case <-ctx.Done():
+			}
+		}
+	}()
+	encoder := json.NewEncoder(output)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case msg, ok := <-lines:
+			if !ok {
+				lines = nil
+				continue
+			}
+			if msg.err != nil {
+				return msg.err
+			}
+			var command pairCommand
+			var reply pairReply
+			if err := json.Unmarshal([]byte(msg.line), &command); err != nil {
+				reply.Error = "invalid JSON command"
+			} else {
+				status, err := handlePairCommand(manager, command)
+				if err != nil {
+					reply.Error = withoutPath(err).Error()
+				} else {
+					reply.Accepted, reply.Status = true, status
+				}
+			}
+			if err := encoder.Encode(reply); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func handlePairCommand(manager *syncplan.PairManager, command pairCommand) ([]syncplan.PairStatus, error) {
+	var err error
+	switch command.Action {
+	case "start":
+		err = manager.Start(command.Pair)
+	case "stop", "stop-now":
+		err = manager.Stop(command.Pair, command.Action == "stop-now")
+	case "status":
+	default:
+		err = errors.New("unknown pair operation")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return manager.Status(command.Pair)
+}

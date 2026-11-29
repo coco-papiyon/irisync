@@ -40,9 +40,9 @@ controller sync-once --config settings.yaml --pair documents --ledger /var/lib/i
 
 退避は試行ごとの `.sync-conflicts/.irisync-transfer-<試行 ID>.backup` に格納し、自動では削除しない。退避先の容量やアクセス権に問題がある場合は既存内容を保持する。`recover=<試行 ID>` が表示された場合は同じ設定・ペア・台帳を使い、`--recover <試行 ID>` を追加して結果を照合する。
 
-## 単一ペアの継続監視
+## ペアの継続監視
 
-`sync-watch` は `sync-once` と同じ台帳・退避設定で起動する。両側で監視を開始し、初回走査後は変更のあったパスを再観測する。SSH 先のエージェントも監視に対応した版を使う。`--pair` を繰り返すと、選んだペアを同じプロセスで監視する。
+`sync-watch` は `sync-once` と同じ台帳・退避設定で起動する。両側で監視を開始し、初回走査後は変更のあったパスを再観測する。コントローラーとエージェントには実体ルート検査に対応した版を使う。`--pair` を繰り返すと、選んだペアを同じプロセスで監視する。同一ホスト上のルートの一致と親子関係を開始時に検査する。
 
 ```text
 controller sync-watch --config settings.yaml --pair documents --pair photos --ledger /var/lib/irisync/local-transfers
@@ -50,8 +50,25 @@ controller sync-watch --config settings.yaml --pair documents --pair photos --le
 
 既定では、あるファイルの初回変更から60秒以上経過し、かつ最後の変更から5秒間更新がないと処理を開始できる。更新が継続しても初回変更から120秒で処理可能になり、実行枠が空き次第処理する。通知を取りこぼした場合に備え、既定30分ごとに双方を走査する。走査で初めて見つかった変更の待機は発見時刻から数える。
 
-通知があふれた場合は、そのペアの反映を止めて監視を登録し直す。同じルートで双方の走査を完了してから処理を再開する。通常の SSH 切断、ルートの世代が変わった場合、走査を確認できない場合は、該当ペアが停止した理由を表示する。
+通知があふれた場合は、そのペアの反映を止めて監視を登録し直す。SSH 切断時は当該ペアだけが再接続し、待機は `sync.retry_interval` から上限まで延びる。どちらの場合も同じルートで双方の走査を完了してから処理を再開する。ルートが置き換わった場合や復旧時に走査の完全性を確認できない場合は、該当ペアの停止理由を表示する。
 
-全体走査やファイル反映を同時に行うペアを `performance.max_concurrent_pairs`（既定5）、各ペアのファイル処理を `performance.max_transfers_per_pair`（既定2）で制限する。再試行には `sync.retry_interval`（既定5秒）を使う。結果を確定できない試行は手動復旧の対象として保持する。
+全体走査やファイル反映を同時に行うペアを `performance.max_concurrent_pairs`（既定5）、各ペアのファイル処理を `performance.max_transfers_per_pair`（既定2）で制限する。再試行には `sync.retry_interval`（既定5秒）を使う。再開時に既存の台帳から未確定の試行を再検証する。結果を確定できない試行は手動復旧の対象として保持する。
+
+明示的なペア指定に代えて `--startup` を渡すと、各ペアの `startup` の設定を使う。 `restore` は SQLite に保存した希望状態を復元し、履歴がなければ停止する。
+
+```text
+controller sync-watch --config settings.yaml --startup --control-stdin --ledger /var/lib/irisync/local-transfers
+```
+
+`--control-stdin` を付けると、標準入力から次のような JSON を1行ずつ送れる。各応答は標準出力、同期の進捗は標準エラーに出る。`accepted` は要求の受理を表し、`actual_state` で停止の完了を確認できる。
+
+```jsonl
+{"action":"start","pair":"documents"}
+{"action":"status"}
+{"action":"stop","pair":"documents"}
+{"action":"stop-now","pair":"photos"}
+```
+
+通常停止は開始済みの処理の完了を待つ。即時停止は実行中の処理を中断し、結果が不明な試行を次回の検証に残す。停止したペアは同じプロセスで再開できる。
 
 `sync-once` と `sync-watch` はペアの `exclude` を共通に使う。パターンはルートからの相対パスに対し、大文字・小文字を区別して照合する。`*.tmp` はルート直下、`**/*.tmp` はすべての階層が対象。除外ディレクトリの子も除外され、既存の基準を削除扱いにしない。内部退避・転送用の名前、シンボリックリンク、ジャンクションは常に同期対象外となる。
