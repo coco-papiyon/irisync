@@ -2,8 +2,10 @@ package scan
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -68,8 +70,19 @@ func TestWatchTreeChangesAndExclusions(t *testing.T) {
 	wait("new", true)
 	write("new/file")
 	wait("new/file", false)
-	if err := os.Rename(filepath.Join(root, "new"), filepath.Join(root, "moved")); err != nil {
-		t.Fatal(err)
+	from, to := filepath.Join(root, "new"), filepath.Join(root, "moved")
+	renameDeadline := time.Now().Add(time.Second)
+	for {
+		err := os.Rename(from, to)
+		if err == nil {
+			break
+		}
+		// A Windows filesystem handle can temporarily prevent the rename.
+		if runtime.GOOS != "windows" || (!errors.Is(err, os.ErrPermission) && !watchSharingViolation(err)) ||
+			time.Now().After(renameDeadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	// The watcher must discover the moved-to subtree and observe later writes.
 	wait("moved", true)
