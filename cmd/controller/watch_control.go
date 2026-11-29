@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"sync"
 
 	"github.com/coco-papiyon/irisync/internal/config"
@@ -25,8 +26,45 @@ type pairReply struct {
 	Error    string                `json:"error,omitempty"`
 }
 
+type watchConfigSource struct {
+	configPath string
+	database   string
+	ledger     string
+	pairIDs    []string
+	startup    bool
+}
+
+func (s watchConfigSource) reload(manager *syncplan.PairManager) error {
+	cfg, err := config.Load(s.configPath)
+	if err != nil {
+		return err
+	}
+	if _, err := databasePath(s.database, cfg.Pairs); err != nil {
+		return err
+	}
+	if _, err := databasePath(filepath.Join(s.ledger, ".irisync-ledger-root"), cfg.Pairs); err != nil {
+		return err
+	}
+	pairs := cfg.Pairs
+	if !s.startup {
+		byID := make(map[string]config.Pair, len(pairs))
+		for _, pair := range pairs {
+			byID[pair.ID] = pair
+		}
+		pairs = make([]config.Pair, 0, len(s.pairIDs))
+		for _, id := range s.pairIDs {
+			pair, exists := byID[id]
+			if !exists {
+				return errors.New("reloaded configuration is missing an explicitly selected pair")
+			}
+			pairs = append(pairs, pair)
+		}
+	}
+	return manager.Reload(pairs, cfg.Sync, cfg.Performance)
+}
+
 func runManagedWatch(ctx context.Context, engine syncplan.Executor, pairs []config.Pair, cfg *config.Config,
-	startup, interactive bool, input io.Reader, stdout, stderr io.Writer) error {
+	startup, interactive bool, reload func(*syncplan.PairManager) error, input io.Reader, stdout, stderr io.Writer) error {
 	var output sync.Mutex
 	reportTo := stdout
 	if interactive {
@@ -73,19 +111,24 @@ func runManagedWatch(ctx context.Context, engine syncplan.Executor, pairs []conf
 		}
 	}
 	if interactive {
-		return controlWatch(ctx, manager, input, stdout)
+		return controlWatch(ctx, manager, func() error {
+			err := reload(manager)
+			if err != nil {
+				output.Lock()
+				fmt.Fprintln(stderr, "reload:", withoutPath(err))
+				output.Unlock()
+			}
+			return err
+		}, input, stdout)
 	}
 	return manager.Wait()
 }
 
 func startupRequest(policy config.Startup, saved state.Desired) state.Desired {
-	if policy == config.Start || (policy == config.Restore && saved == state.Running) {
-		return state.Running
-	}
-	return state.Stopped
+	return syncplan.RequestedState(policy, saved)
 }
 
-func controlWatch(ctx context.Context, manager *syncplan.PairManager, input io.Reader, output io.Writer) error {
+func controlWatch(ctx context.Context, manager *syncplan.PairManager, reload func() error, input io.Reader, output io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type lineResult struct {
@@ -128,7 +171,7 @@ func controlWatch(ctx context.Context, manager *syncplan.PairManager, input io.R
 			if err := json.Unmarshal([]byte(msg.line), &command); err != nil {
 				reply.Error = "invalid JSON command"
 			} else {
-				status, err := handlePairCommand(manager, command)
+				status, err := handlePairCommand(manager, reload, command)
 				if err != nil {
 					reply.Error = withoutPath(err).Error()
 				} else {
@@ -142,7 +185,7 @@ func controlWatch(ctx context.Context, manager *syncplan.PairManager, input io.R
 	}
 }
 
-func handlePairCommand(manager *syncplan.PairManager, command pairCommand) ([]syncplan.PairStatus, error) {
+func handlePairCommand(manager *syncplan.PairManager, reload func() error, command pairCommand) ([]syncplan.PairStatus, error) {
 	var err error
 	switch command.Action {
 	case "start":
@@ -150,6 +193,11 @@ func handlePairCommand(manager *syncplan.PairManager, command pairCommand) ([]sy
 	case "stop", "stop-now":
 		err = manager.Stop(command.Pair, command.Action == "stop-now")
 	case "status":
+	case "reload":
+		if command.Pair != "" {
+			return nil, errors.New("reload does not take a pair ID")
+		}
+		err = reload()
 	default:
 		err = errors.New("unknown pair operation")
 	}
