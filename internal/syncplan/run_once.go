@@ -229,7 +229,10 @@ func (e Executor) applyObservation(ctx context.Context, pair config.Pair, d Deci
 		result.Deleted = true
 	case NoChange:
 		if prior == nil {
-			return errors.New("missing unchanged baseline")
+			if d.Local.Presence != Absent || d.Remote.Presence != Absent {
+				return errors.New("missing unchanged baseline")
+			}
+			return e.Store.FinishUnchanged(ctx, id, attempt)
 		}
 		result = *prior
 	}

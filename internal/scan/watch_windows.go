@@ -90,7 +90,7 @@ func (n *treeNotifier) Add(path string) error {
 					return
 				case n.notices <- e:
 				default:
-					n.fail(ErrWatchRescan)
+					n.fail(ErrWatchOverflow)
 					return
 				}
 			}

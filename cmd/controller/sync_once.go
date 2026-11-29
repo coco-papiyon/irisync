@@ -22,7 +22,11 @@ func runSync(mode string, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	configPath := flags.String("config", "", "pair configuration path")
-	pairID := flags.String("pair", "", "pair ID")
+	var pairIDs []string
+	flags.Func("pair", "pair ID (repeatable for sync-watch)", func(id string) error {
+		pairIDs = append(pairIDs, id)
+		return nil
+	})
 	dbPath := flags.String("state-db", "", "override the SQLite state database path")
 	ledger := flags.String("ledger", "", "trusted local transfer ledger directory")
 	backup := flags.String("backup-token", "", "expected local backup identity marker")
@@ -37,7 +41,7 @@ func runSync(mode string, args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	if flags.NArg() != 0 || *configPath == "" || *pairID == "" || *ledger == "" {
+	if flags.NArg() != 0 || *configPath == "" || len(pairIDs) == 0 || *ledger == "" {
 		fmt.Fprintf(stderr, "%s requires --config, --pair and --ledger\n", mode)
 		return 2
 	}
@@ -46,17 +50,26 @@ func runSync(mode string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, withoutPath(err))
 		return 1
 	}
-	var pair config.Pair
-	for _, p := range cfg.Pairs {
-		if p.ID == *pairID {
-			pair = p
-			break
-		}
-	}
-	if pair.ID == "" {
-		fmt.Fprintln(stderr, "unknown pair")
+	if mode == "sync-once" && len(pairIDs) != 1 {
+		fmt.Fprintln(stderr, "sync-once accepts exactly one --pair")
 		return 2
 	}
+	byID := make(map[string]config.Pair, len(cfg.Pairs))
+	for _, p := range cfg.Pairs {
+		byID[p.ID] = p
+	}
+	pairs := make([]config.Pair, 0, len(pairIDs))
+	seen := make(map[string]bool)
+	for _, id := range pairIDs {
+		pair, ok := byID[id]
+		if !ok || seen[id] {
+			fmt.Fprintln(stderr, "unknown or repeated pair")
+			return 2
+		}
+		seen[id] = true
+		pairs = append(pairs, pair)
+	}
+	pair := pairs[0]
 	if *dbPath == "" {
 		*dbPath = *configPath + ".state.sqlite3"
 	}
@@ -80,8 +93,14 @@ func runSync(mode string, args []string, stdout, stderr io.Writer) int {
 	engine := syncplan.Executor{Store: store, LocalLedger: *ledger,
 		LocalBackup: scan.BackupPolicy{Token: *backup, Cooperative: *cooperative}}
 	if mode == "sync-watch" {
-		err := engine.RunWatch(ctx, pair, cfg.Sync, func(result syncplan.RunResult) {
-			fmt.Fprintf(stdout, "applied=%d unresolved=%d\n", result.Applied, result.Unresolved)
+		err := engine.RunWatchPairs(ctx, pairs, cfg.Sync, cfg.Performance, func(id string, result syncplan.RunResult) {
+			if len(pairs) == 1 {
+				fmt.Fprintf(stdout, "applied=%d unresolved=%d\n", result.Applied, result.Unresolved)
+			} else {
+				fmt.Fprintf(stdout, "pair=%q applied=%d unresolved=%d\n", id, result.Applied, result.Unresolved)
+			}
+		}, func(id string, err error) {
+			fmt.Fprintf(stderr, "pair %q stopped: %s\n", id, withoutPath(err))
 		})
 		if err != nil {
 			fmt.Fprintln(stderr, withoutPath(err))

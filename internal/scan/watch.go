@@ -14,6 +14,7 @@ import (
 )
 
 var ErrWatchRescan = errors.New("watch lost coverage; a full rescan is required")
+var ErrWatchOverflow = errors.New("watch notification buffer overflow")
 
 type Change struct {
 	Path    string
@@ -355,7 +356,10 @@ func (t *watchedTree) run(ctx context.Context, events chan<- Change, failures ch
 	defer t.watcher.Close()
 	fail := func(err error) {
 		if ctx.Err() == nil {
-			failures <- fmt.Errorf("%w: %v", ErrWatchRescan, err)
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				err = errors.Join(ErrWatchOverflow, err)
+			}
+			failures <- errors.Join(ErrWatchRescan, err)
 		}
 	}
 	for {
@@ -386,7 +390,7 @@ func (t *watchedTree) run(ctx context.Context, events chan<- Change, failures ch
 			case <-ctx.Done():
 				return
 			default:
-				fail(ErrWatchRescan)
+				fail(ErrWatchOverflow)
 				return
 			}
 		}

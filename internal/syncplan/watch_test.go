@@ -15,10 +15,10 @@ func TestWatchFailureBeforeStartupDoesNotDispatch(t *testing.T) {
 	failure := errors.New("notification lost before startup")
 	failures <- failure
 	called := false
-	err := runWatchLoop(context.Background(), scan.Watch{Errors: failures}, scan.Watch{}, scan.Filter{}, config.Sync{}, nil,
-		func(context.Context, func(string) bool) (RunResult, error) {
+	err := runWatchLoop(context.Background(), scan.Watch{Errors: failures}, scan.Watch{}, scan.Filter{}, changes{}, watchInitial, nil,
+		func(context.Context, watchJob) watchResult {
 			called = true
-			return RunResult{}, nil
+			return watchResult{}
 		})
 	if called || !errors.Is(err, scan.ErrWatchRescan) || !errors.Is(err, failure) {
 		t.Fatalf("startup dispatched after watch loss: called=%t error=%v", called, err)

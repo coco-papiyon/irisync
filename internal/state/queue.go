@@ -66,6 +66,60 @@ func (s *Store) Queue(ctx context.Context, pairID string) ([]QueueItem, error) {
 	return items, rows.Err()
 }
 
+// EnsureQueued reuses the earliest outstanding item for this path. Running
+// and unverified items keep their ownership and are never reset by events.
+func (s *Store) EnsureQueued(ctx context.Context, pairID, path string) (int64, error) {
+	if pairID == "" {
+		return 0, errors.New("pair ID is empty")
+	}
+	if err := scan.ValidateRelativePath(path); err != nil {
+		return 0, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO sync_queue(pair_id,relative_path)
+		SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM sync_queue WHERE pair_id=? AND relative_path=?)`, pairID, path, pairID, path); err != nil {
+		return 0, err
+	}
+	var id int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM sync_queue WHERE pair_id=? AND relative_path=? ORDER BY id LIMIT 1`, pairID, path).Scan(&id); err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
+}
+
+// DeferVerifiedWork schedules only an attempt for which no unverified
+// transfer exists. A newer attempt or verified receipt is left untouched.
+func (s *Store) DeferVerifiedWork(ctx context.Context, id, attempt int64, at time.Time) (bool, error) {
+	rows, err := s.db.ExecContext(ctx, `UPDATE sync_queue SET status='retry_wait',retry_at=? WHERE id=? AND attempts=?
+		AND status IN ('running','waiting','retry_wait')
+		AND NOT EXISTS(SELECT 1 FROM transfer_attempts WHERE queue_id=? AND phase!='confirmed')`,
+		timestamp(at), id, attempt, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := rows.RowsAffected()
+	return n != 0, err
+}
+
+func (s *Store) FinishUnchanged(ctx context.Context, id, attempt int64) error {
+	rows, err := s.db.ExecContext(ctx, `DELETE FROM sync_queue WHERE id=? AND attempts=? AND status='running'
+		AND NOT EXISTS(SELECT 1 FROM transfer_attempts WHERE queue_id=? AND phase!='confirmed')`, id, attempt, id)
+	return changed(rows, err, "queue item cannot be completed as unchanged")
+}
+
+// ResetWatchClaims runs only after the pair's worker has stopped. A claim
+// alone is safe to observe again; a durable transfer needs verification.
+func (s *Store) ResetWatchClaims(ctx context.Context, pairID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE sync_queue SET status=CASE WHEN EXISTS(
+		SELECT 1 FROM transfer_attempts WHERE queue_id=sync_queue.id AND phase!='confirmed'
+	) THEN 'needs_verification' ELSE 'waiting' END WHERE pair_id=? AND status='running'`, pairID)
+	return err
+}
+
 // Claim returns the attempt number to use when finalizing or retrying the work.
 func (s *Store) Claim(ctx context.Context, id int64, now time.Time) (int64, error) {
 	var attempt int64

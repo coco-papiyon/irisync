@@ -26,6 +26,36 @@ func openTestStore(t *testing.T, ctx context.Context, path string) *Store {
 	return store
 }
 
+func TestWatchQueueDeduplicatesAndPreservesClaim(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t, ctx, filepath.Join(t.TempDir(), "watch.sqlite3"))
+	id, err := store.EnsureQueued(ctx, "pair", "file")
+	must(t, err)
+	now := time.Now()
+	attempt := claimTestItem(t, ctx, store, id, now)
+	for i := 0; i < 30; i++ {
+		got, err := store.EnsureQueued(ctx, "pair", "file")
+		if err != nil || got != id {
+			t.Fatalf("duplicate queue item: %d %v", got, err)
+		}
+	}
+	if _, err := store.Claim(ctx, id, now); err == nil {
+		t.Fatal("duplicate notification acquired a live claim")
+	}
+	at := now.Add(time.Minute)
+	scheduled, err := store.DeferVerifiedWork(ctx, id, attempt, at)
+	must(t, err)
+	if !scheduled {
+		t.Fatal("verified retry was not scheduled")
+	}
+	if _, err := store.Claim(ctx, id, now); err == nil {
+		t.Fatal("retry was claimed before its deadline")
+	}
+	if next := claimTestItem(t, ctx, store, id, at); next != attempt+1 {
+		t.Fatalf("unexpected retry attempt %d", next)
+	}
+}
+
 func claimTestItem(t *testing.T, ctx context.Context, store *Store, id int64, now time.Time) int64 {
 	t.Helper()
 	attempt, err := store.Claim(ctx, id, now)
