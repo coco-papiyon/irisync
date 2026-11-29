@@ -213,6 +213,14 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 		if _, found, err := store.Baseline(ctx, pair.ID, name); err != nil || found {
 			t.Fatalf("pre-recovery baseline: %t %v", found, err)
 		}
+		excluded := pair
+		excluded.Exclude = []string{name}
+		if result, err := e.Recover(ctx, excluded, r.ID); err == nil || result != TransferVerify {
+			t.Fatalf("recovery of excluded path: %s %v", result, err)
+		}
+		if _, found, err := store.Baseline(ctx, pair.ID, name); err != nil || found {
+			t.Fatalf("excluded recovery advanced baseline: %t %v", found, err)
+		}
 		result, err := e.Recover(ctx, pair, r.ID)
 		if err != nil || result != TransferApplied {
 			t.Fatalf("recover: %s %v", result, err)
@@ -274,6 +282,89 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 			t.Fatalf("winner: %q %v", result, err)
 		}
 		backupHas(t, local, []byte("local"))
+	})
+	t.Run("watch dispatches changes from both sides", func(t *testing.T) {
+		pair := pair
+		pair.Exclude = []string{"**/*.tmp"}
+		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		reported := make(chan RunResult, 8)
+		done := make(chan error, 1)
+		go func() {
+			done <- e.RunWatch(ctx, pair, config.Sync{MinDelay: 80 * time.Millisecond, IdleDelay: 20 * time.Millisecond, MaxDelay: 200 * time.Millisecond}, func(result RunResult) {
+				select {
+				case reported <- result:
+				case <-ctx.Done():
+				}
+			})
+		}()
+		joined := false
+		defer func() {
+			cancel()
+			if !joined {
+				<-done
+			}
+		}()
+		next := func() RunResult {
+			t.Helper()
+			select {
+			case r := <-reported:
+				return r
+			case err := <-done:
+				joined = true
+				t.Fatalf("watch ended: %v", err)
+			case <-ctx.Done():
+				t.Fatal("watch timed out")
+			}
+			return RunResult{}
+		}
+		if r := next(); r.Unresolved != 0 {
+			t.Fatalf("startup: %+v", r)
+		}
+		for path, data := range map[string]string{filepath.Join(local, "watch-up"): "local change", filepath.Join(agent, "watch-down"): "remote change", filepath.Join(local, "skip.tmp"): "excluded"} {
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		applied := 0
+		for applied < 2 {
+			r := next()
+			if r.Unresolved != 0 {
+				t.Fatalf("watch result: %+v", r)
+			}
+			applied += r.Applied
+		}
+		for path, want := range map[string]string{filepath.Join(local, "watch-down"): "remote change", filepath.Join(agent, "watch-up"): "local change"} {
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != want {
+				t.Fatalf("changed file %q: %q %v", path, data, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(agent, "skip.tmp")); !os.IsNotExist(err) {
+			t.Fatalf("excluded file: %v", err)
+		}
+	})
+	t.Run("exclusion preserves an existing baseline", func(t *testing.T) {
+		previous, found, err := store.Baseline(ctx, pair.ID, "conflict")
+		if err != nil || !found {
+			t.Fatalf("baseline: %t %v", found, err)
+		}
+		if err := os.Remove(filepath.Join(local, "conflict")); err != nil {
+			t.Fatal(err)
+		}
+		pair := pair
+		pair.Exclude = []string{"conflict"}
+		if _, err := e.RunOnce(ctx, pair); err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.ReadFile(filepath.Join(agent, "conflict"))
+		if err != nil || string(file) != "remote" {
+			t.Fatalf("excluded file changed: %q %v", file, err)
+		}
+		current, found, err := store.Baseline(ctx, pair.ID, "conflict")
+		if err != nil || !found || current != previous {
+			t.Fatalf("excluded baseline changed: %+v %t %v", current, found, err)
+		}
 	})
 }
 

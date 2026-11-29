@@ -21,11 +21,16 @@ type RunResult struct {
 // RunOnce scans and processes a single pair. A failed or partial inventory
 // never establishes absence for an unverified path.
 func (e Executor) RunOnce(ctx context.Context, pair config.Pair) (RunResult, error) {
+	return e.runSelection(ctx, pair, nil)
+}
+
+func (e Executor) runSelection(ctx context.Context, pair config.Pair, selected func(string) bool) (RunResult, error) {
 	var report RunResult
-	if len(pair.Exclude) > 0 {
-		return report, errors.New("sync-once does not yet support configured exclusions")
+	filter, err := scan.NewFilter(pair.Exclude)
+	if err != nil {
+		return report, err
 	}
-	local, err := scan.ScanInventory(ctx, pair.LocalPath)
+	local, err := scan.ScanFiltered(ctx, pair.LocalPath, filter)
 	if err != nil {
 		return report, err
 	}
@@ -33,22 +38,28 @@ func (e Executor) RunOnce(ctx context.Context, pair config.Pair) (RunResult, err
 	if err != nil {
 		return report, err
 	}
+	if (e.localRootID != "" && e.localRootID != local.RootID) || (e.agentRootID != "" && e.agentRootID != remoteInventory.RootID) {
+		return report, scan.ErrWatchRescan
+	}
 	e.localRootID, e.agentRootID = local.RootID, remoteInventory.RootID
 	plan, err := Plan(ctx, e.Store, pair, local, remoteInventory)
 	if err != nil {
 		return report, err
 	}
-	generation, err := e.Store.StartScan(ctx, pair.ID)
-	if err != nil {
-		return report, err
-	}
-	observed := int64(len(local.Files) + len(remoteInventory.Files))
-	if err := e.Store.SaveScanProgress(ctx, pair.ID, generation, observed, &observed, nil); err != nil {
-		return report, err
+	var generation int64
+	if selected == nil {
+		generation, err = e.Store.StartScan(ctx, pair.ID)
+		if err != nil {
+			return report, err
+		}
+		observed := int64(len(local.Files) + len(remoteInventory.Files))
+		if err := e.Store.SaveScanProgress(ctx, pair.ID, generation, observed, &observed, nil); err != nil {
+			return report, err
+		}
 	}
 	for _, inventory := range []scan.Inventory{local, remoteInventory} {
 		for _, issue := range inventory.Issues {
-			if issue.Kind != scan.ReservedName {
+			if issue.Kind != scan.ReservedName && !filter.Excludes(issue.Path) && (selected == nil || issue.Path == "" || selected(issue.Path)) {
 				report.Unresolved++
 			}
 		}
@@ -65,6 +76,9 @@ func (e Executor) RunOnce(ctx context.Context, pair config.Pair) (RunResult, err
 	}
 	var runErr error
 	for _, d := range plan {
+		if selected != nil && !selected(d.Path) {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return report, errors.Join(runErr, err)
 		}
@@ -121,17 +135,31 @@ func (e Executor) RunOnce(ctx context.Context, pair config.Pair) (RunResult, err
 	if err != nil {
 		return report, errors.Join(runErr, err)
 	}
-	if len(pending) > report.Unresolved {
-		report.Unresolved = len(pending)
+	active := 0
+	for _, item := range pending {
+		if !filter.Excludes(item.Path) && (selected == nil || selected(item.Path)) {
+			active++
+		}
+	}
+	if active > report.Unresolved {
+		report.Unresolved = active
 	}
 	transfers, err := e.Store.PendingTransfers(ctx, pair.ID)
 	if err != nil {
 		return report, errors.Join(runErr, err)
 	}
-	if len(transfers) > report.Unresolved {
-		report.Unresolved = len(transfers)
+	active = 0
+	for _, transfer := range transfers {
+		if !filter.Excludes(transfer.Path) && (selected == nil || selected(transfer.Path)) {
+			active++
+		}
 	}
-	if report.Unresolved == 0 {
+	if active > report.Unresolved {
+		report.Unresolved = active
+	}
+	// The database requires an empty queue. Do not complete initialization
+	// while preserved excluded queue entries still exist.
+	if selected == nil && report.Unresolved == 0 && len(pending) == 0 {
 		runErr = errors.Join(runErr, e.Store.CompleteInitialSync(ctx, pair.ID, generation, time.Now()))
 	}
 	return report, runErr
@@ -150,6 +178,7 @@ func inventoryAgent(ctx context.Context, pair config.Pair) (scan.Inventory, erro
 	if err != nil {
 		return scan.Inventory{}, err
 	}
+	r.Exclude = pair.Exclude
 	s, err := remote.OpenTransferSession(ctx, pair.SSH)
 	if err != nil {
 		return scan.Inventory{}, err

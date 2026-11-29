@@ -26,6 +26,10 @@ func Plan(ctx context.Context, db BaselineReader, pair config.Pair, local, remot
 	if err != nil {
 		return nil, err
 	}
+	filter, err := scan.NewFilter(pair.Exclude)
+	if err != nil {
+		return nil, err
+	}
 	baselines, err := db.Baselines(ctx, pair.ID)
 	if err != nil {
 		return nil, err
@@ -43,6 +47,9 @@ func Plan(ctx context.Context, db BaselineReader, pair config.Pair, local, remot
 		if err := scan.ValidateRelativePath(baseline.Path); err != nil {
 			return nil, err
 		}
+		if filter.Excludes(baseline.Path) {
+			continue
+		}
 		if _, duplicate := paths[baseline.Path]; duplicate {
 			return nil, errors.New("duplicate synchronization baseline")
 		}
@@ -51,6 +58,9 @@ func Plan(ctx context.Context, db BaselineReader, pair config.Pair, local, remot
 	}
 	for _, index := range []inventoryIndex{localIndex, remoteIndex} {
 		for path := range index.files {
+			if filter.Excludes(path) {
+				continue
+			}
 			if _, exists := paths[path]; !exists {
 				paths[path] = nil
 			}

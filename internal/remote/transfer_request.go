@@ -29,6 +29,7 @@ type TransferRequest struct {
 	Limit                        int64
 	Previous                     *scan.File `json:",omitempty"`
 	Delete                       bool       `json:",omitempty"`
+	Exclude                      []string   `json:",omitempty"`
 }
 
 func (r TransferRequest) valid() bool {
@@ -232,7 +233,11 @@ func serveTransfer(ctx context.Context, in io.ReadCloser, out io.WriteCloser, po
 	}
 	switch control.Step {
 	case "inventory":
-		inventory, err := scan.ScanInventory(ctx, rule.Root)
+		filter, err := scan.NewFilter(req.Exclude)
+		if err != nil {
+			return writeMessage(out, message{Type: "failure", Code: "scan_failed"})
+		}
+		inventory, err := scan.ScanFiltered(ctx, rule.Root, filter)
 		if err != nil {
 			return writeMessage(out, message{Type: "failure", Code: "scan_failed"})
 		}

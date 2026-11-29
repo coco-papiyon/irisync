@@ -19,6 +19,9 @@ func run(args []string, stderr io.Writer) int {
 	if len(args) != 0 && args[0] == "sync-once" {
 		return runSyncOnce(args[1:], os.Stdout, stderr)
 	}
+	if len(args) != 0 && args[0] == "sync-watch" {
+		return runSync("sync-watch", args[1:], os.Stdout, stderr)
+	}
 	if len(args) != 0 && args[0] == "scan-remote" {
 		return runRemoteScan(args[1:], os.Stdout, stderr)
 	}
@@ -29,6 +32,7 @@ func run(args []string, stderr io.Writer) int {
 		flags.PrintDefaults()
 		fmt.Fprintln(stderr, "  controller scan-remote --config <path> --pair <id>")
 		fmt.Fprintln(stderr, "  controller sync-once --config <path> --pair <id> --ledger <directory>")
+		fmt.Fprintln(stderr, "  controller sync-watch --config <path> --pair <id> --ledger <directory>")
 	}
 	var configPath string
 	var hasConfig bool

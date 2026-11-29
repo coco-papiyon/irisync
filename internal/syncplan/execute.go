@@ -44,6 +44,13 @@ func lockPath(pair, path string) func() {
 }
 
 func (e Executor) Execute(ctx context.Context, pair config.Pair, d Decision, prior *state.File, queueID, attempt int64) (TransferOutcome, error) {
+	filter, err := scan.NewFilter(pair.Exclude)
+	if err != nil {
+		return "", err
+	}
+	if filter.Excludes(d.Path) {
+		return TransferReobserve, nil
+	}
 	defer lockPath(pair.ID, d.Path)()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
@@ -308,6 +315,13 @@ func (e Executor) Recover(ctx context.Context, pair config.Pair, id string) (Tra
 	}
 	if !found || a.PairID != pair.ID {
 		return TransferVerify, errors.New("transfer attempt not found for configured pair")
+	}
+	filter, err := scan.NewFilter(pair.Exclude)
+	if err != nil {
+		return TransferVerify, err
+	}
+	if filter.Excludes(a.Path) {
+		return TransferVerify, errors.New("transfer path is excluded by the current pair configuration")
 	}
 	defer lockPath(pair.ID, a.Path)()
 	return e.recover(ctx, pair, id)

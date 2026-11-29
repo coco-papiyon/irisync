@@ -61,6 +61,7 @@ type scanner struct {
 	root        *os.File
 	result      Result
 	directories *[]string
+	filter      Filter
 }
 
 // Scan walks a root without following links or reading special files. It
@@ -68,18 +69,22 @@ type scanner struct {
 // A non-nil error indicates that the root could not be scanned or the scan
 // was canceled. Paths covered by issues, or by a root error, are unconfirmed.
 func Scan(ctx context.Context, rootPath string) (Result, error) {
-	return scanRoot(ctx, rootPath, nil, nil)
+	return scanRoot(ctx, rootPath, nil, nil, Filter{})
 }
 
 // ScanInventory walks the same root as Scan and also records directories.
 func ScanInventory(ctx context.Context, rootPath string) (Inventory, error) {
+	return ScanFiltered(ctx, rootPath, Filter{})
+}
+
+func ScanFiltered(ctx context.Context, rootPath string, filter Filter) (Inventory, error) {
 	var directories []string
 	var rootID string
-	result, err := scanRoot(ctx, rootPath, &directories, &rootID)
+	result, err := scanRoot(ctx, rootPath, &directories, &rootID, filter)
 	return Inventory{Result: result, Directories: directories, RootID: rootID, Complete: err == nil}, err
 }
 
-func scanRoot(ctx context.Context, rootPath string, directories *[]string, rootID *string) (Result, error) {
+func scanRoot(ctx context.Context, rootPath string, directories *[]string, rootID *string, filter Filter) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{Issues: []Issue{{Kind: Unscanned, Err: err}}}, err
 	}
@@ -111,7 +116,7 @@ func scanRoot(ctx context.Context, rootPath string, directories *[]string, rootI
 			return Result{}, err
 		}
 	}
-	s := scanner{ctx: ctx, root: root, directories: directories}
+	s := scanner{ctx: ctx, root: root, directories: directories, filter: filter}
 	openCurrentRoot := func() (*os.File, error) { return openRoot(absolute) }
 	if err := s.walk(root, "", openCurrentRoot); err != nil {
 		s.record("", Unscanned, err)
@@ -166,6 +171,9 @@ func (s *scanner) walk(directory *os.File, relative string, openCurrent func() (
 		// one as ordinary user data or silently discarding it.
 		if IsManagedName(name) {
 			s.record(child, ReservedName, nil)
+			continue
+		}
+		if s.filter.Excludes(child) {
 			continue
 		}
 		if collisions[name] {

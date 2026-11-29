@@ -50,12 +50,19 @@ func serveWithPolicy(ctx context.Context, in io.ReadCloser, out io.WriteCloser, 
 		return writeMessage(out, message{Type: "failure", Code: "incompatible"})
 	}
 	reply := hello()
+	watchMode := len(policy) > 0 && slices.Contains(initial.Features, watchFeature)
+	if watchMode {
+		reply.Features = append(reply.Features, watchFeature)
+	}
 	transferMode := len(policy) > 0 && slices.Contains(initial.Features, transferFeature)
 	if transferMode {
 		reply.Features = append(reply.Features, transferFeature)
 	}
 	if err := writeMessage(out, reply); err != nil {
 		return err
+	}
+	if watchMode {
+		return serveWatch(ctx, in, out, policy)
 	}
 	if transferMode {
 		return serveTransfer(ctx, in, out, policy)
