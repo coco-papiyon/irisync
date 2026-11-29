@@ -352,14 +352,17 @@ func runWatchLoop(ctx context.Context, local, agent scan.Watch, filter scan.Filt
 			pending.saveRetries(result.retries)
 		}
 	}()
+	watchFault := func() error {
+		if err := watchFailure(local); err != nil {
+			return err
+		}
+		return watchFailure(agent)
+	}
 	start := func(job watchJob) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := watchFailure(local); err != nil {
-			return err
-		}
-		if err := watchFailure(agent); err != nil {
+		if err := watchFault(); err != nil {
 			return err
 		}
 		running = job.mode
@@ -416,6 +419,12 @@ func runWatchLoop(ctx context.Context, local, agent scan.Watch, filter scan.Filt
 			}
 		case result := <-done:
 			active = false
+			// A fault may already be buffered when the worker returns.
+			if err := watchFault(); err != nil {
+				pending.restore(flight, flightRetries)
+				pending.saveRetries(result.retries)
+				return err
+			}
 			if result.err != nil {
 				pending.restore(flight, flightRetries)
 				return result.err

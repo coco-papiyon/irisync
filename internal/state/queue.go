@@ -18,6 +18,9 @@ const (
 	NeedsVerification QueueStatus = "needs_verification"
 )
 
+// ErrQueueNotReady indicates that the item could not be claimed in its current state.
+var ErrQueueNotReady = errors.New("queue item is not ready")
+
 type QueueItem struct {
 	ID       int64
 	PairID   string
@@ -134,7 +137,7 @@ func (s *Store) Claim(ctx context.Context, id int64, now time.Time) (int64, erro
 					AND transfer.phase != 'confirmed')
 		RETURNING attempts`, id, timestamp(now)).Scan(&attempt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, errors.New("queue item is not ready")
+		return 0, ErrQueueNotReady
 	}
 	return attempt, err
 }

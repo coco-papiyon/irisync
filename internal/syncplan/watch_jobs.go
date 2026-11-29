@@ -331,7 +331,10 @@ func (e Executor) watchFile(ctx context.Context, pair config.Pair, job fileJob, 
 	}
 	attempt, err := e.Store.Claim(ctx, id, time.Now())
 	if err != nil {
-		return TransferVerify, time.Time{}, err
+		if errors.Is(err, state.ErrQueueNotReady) {
+			return TransferReobserve, time.Time{}, nil
+		}
+		return "", time.Time{}, err
 	}
 	outcome := TransferReobserve
 	switch d.Action {

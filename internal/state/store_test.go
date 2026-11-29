@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -39,8 +40,8 @@ func TestWatchQueueDeduplicatesAndPreservesClaim(t *testing.T) {
 			t.Fatalf("duplicate queue item: %d %v", got, err)
 		}
 	}
-	if _, err := store.Claim(ctx, id, now); err == nil {
-		t.Fatal("duplicate notification acquired a live claim")
+	if _, err := store.Claim(ctx, id, now); !errors.Is(err, ErrQueueNotReady) {
+		t.Fatalf("duplicate notification claim: %v", err)
 	}
 	at := now.Add(time.Minute)
 	scheduled, err := store.DeferVerifiedWork(ctx, id, attempt, at)
@@ -48,8 +49,8 @@ func TestWatchQueueDeduplicatesAndPreservesClaim(t *testing.T) {
 	if !scheduled {
 		t.Fatal("verified retry was not scheduled")
 	}
-	if _, err := store.Claim(ctx, id, now); err == nil {
-		t.Fatal("retry was claimed before its deadline")
+	if _, err := store.Claim(ctx, id, now); !errors.Is(err, ErrQueueNotReady) {
+		t.Fatalf("claim before retry deadline: %v", err)
 	}
 	if next := claimTestItem(t, ctx, store, id, at); next != attempt+1 {
 		t.Fatalf("unexpected retry attempt %d", next)

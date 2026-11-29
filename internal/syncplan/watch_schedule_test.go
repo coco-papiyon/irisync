@@ -50,13 +50,14 @@ func TestPeriodicWatchScanDiscoversMissedChange(t *testing.T) {
 
 func TestWatchOverflowRecoversButDisconnectAndRootChangeStop(t *testing.T) {
 	for _, tt := range []struct {
-		name                    string
-		fault                   error
-		changeRoot, wantRestore bool
+		name                                 string
+		fault                                error
+		changeRoot, jobFailures, wantRestore bool
 	}{
-		{"overflow", scan.ErrWatchOverflow, false, true},
-		{"disconnect", io.EOF, false, false},
-		{"root replaced", scan.ErrWatchOverflow, true, false},
+		{name: "overflow", fault: scan.ErrWatchOverflow, wantRestore: true},
+		{name: "overflow with concurrent job failure", fault: scan.ErrWatchOverflow, jobFailures: true, wantRestore: true},
+		{name: "disconnect", fault: io.EOF},
+		{name: "root replaced", fault: scan.ErrWatchOverflow, changeRoot: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -77,6 +78,9 @@ func TestWatchOverflowRecoversButDisconnectAndRootChangeStop(t *testing.T) {
 				switch job.mode {
 				case watchInitial:
 					agentFault <- tt.fault
+					if tt.jobFailures {
+						return watchResult{err: errors.New("job failed during overflow")}
+					}
 					<-ctx.Done()
 					return watchResult{err: ctx.Err()}
 				case watchRestore:
