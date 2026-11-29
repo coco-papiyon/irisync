@@ -103,4 +103,13 @@ controller serve --config settings.yaml --ledger /var/lib/irisync/local-transfer
 - `GET /api/v1/config` で運用設定を確認し、`POST /api/v1/config/reload` で YAML を再読込する。`PUT /api/v1/pairs/{id}/startup` は `{"mode":"restore"}` などで次回起動の方針を更新し、`{"mode":null}` で YAML の指定へ戻す。
 - `GET /api/v1/stream` は SSE の `snapshot` イベントを返す。接続し直すと、その時点の状態と操作を取得できる。
 
+### 履歴・メトリクス・競合の参照
+
+- `GET /api/v1/events` は通常イベントを返す。`pair` で絞り込み、`kind=operation` で HTTP 操作の結果を取得できる。`GET /api/v1/metrics` も `pair` で絞り込める。`archived_generation` は旧ルート世代を示す。
+- `GET /api/v1/pairs/{id}/files` は同期基準とキューを相対パス順で返す。`GET /api/v1/pairs/{id}/files/history` はファイル履歴を返し、URL エンコードした相対パスを `path` で指定できる。
+- `GET /api/v1/conflicts` と `GET /api/v1/pairs/{id}/conflicts` で一覧を取得する。監査 ID は一覧の `operation_id` を使い、`GET /api/v1/conflicts/{id}` で詳細、`GET /api/v1/conflicts/{id}/diff` で記録時点の差分を取得する。`PUT /api/v1/conflicts/{id}/review` は確認状態を保存する。
+- ページの上限は `limit` で指定できる。既定は100件、最大500件。応答の `next_before` は次回の `before`、`next_after` は次回の `after` に指定する。
+
+差分は UTF-8（BOM ありを含む）と BOM 付き UTF-16 を対象に、片側256 KiB・1万行、出力64 KiBまで保存する。対応外の形式、上限超過、導入前の監査などでは差分を表示できない理由を返す。競合の確認と通常イベントの保存期間は、退避ファイルに影響しない。
+
 `sync-once` と `sync-watch` はペアの `exclude` を共通に使う。パターンはルートからの相対パスに対し、大文字・小文字を区別して照合する。`*.tmp` はルート直下、`**/*.tmp` はすべての階層が対象。除外ディレクトリの子も除外され、既存の基準を削除扱いにしない。内部退避・転送用の名前、シンボリックリンク、ジャンクションは常に同期対象外となる。

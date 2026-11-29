@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"sync/atomic"
+	"time"
 
 	"github.com/coco-papiyon/irisync/internal/config"
 	"github.com/coco-papiyon/irisync/internal/state"
@@ -39,11 +40,12 @@ type StartupView struct {
 }
 
 type Backend struct {
-	Manager *syncplan.PairManager
-	Store   *state.Store
-	Config  func() Configuration
-	Reload  func() error
-	Startup func(string, config.Startup) error
+	Manager      *syncplan.PairManager
+	Store        *state.Store
+	Config       func() Configuration
+	Reload       func() error
+	Startup      func(string, config.Startup) error
+	HistoryError func()
 }
 
 type API struct {
@@ -61,7 +63,18 @@ func New(ctx context.Context, endpoint Endpoint, backend Backend) (*API, error) 
 		return nil, errors.New("could not create HTTP server identifier")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	a := &API{backend: backend, cancel: cancel, ops: newOperations(ctx, hex.EncodeToString(nonce[:])),
+	record := func(op operation) {
+		event := state.Event{Pair: op.Pair, Kind: "http_" + op.Kind, Outcome: op.State, OperationID: op.ID}
+		if op.Error != nil {
+			event.ErrorCode = op.Error.Code
+		}
+		writeCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer stop()
+		if err := backend.Store.RecordEvent(writeCtx, event, state.Counters{}); err != nil && backend.HistoryError != nil {
+			backend.HistoryError()
+		}
+	}
+	a := &API{backend: backend, cancel: cancel, ops: newOperations(ctx, hex.EncodeToString(nonce[:]), record),
 		streams: make(chan struct{}, 16)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/status", requireMethod(http.MethodGet, a.status))
@@ -80,6 +93,15 @@ func New(ctx context.Context, endpoint Endpoint, backend Backend) (*API, error) 
 	mux.HandleFunc("/api/v1/config", requireMethod(http.MethodGet, a.configuration))
 	mux.HandleFunc("/api/v1/config/reload", requireMethod(http.MethodPost, a.reload))
 	mux.HandleFunc("/api/v1/stream", requireMethod(http.MethodGet, a.stream))
+	mux.HandleFunc("/api/v1/events", allowQueries(http.MethodGet, a.events))
+	mux.HandleFunc("/api/v1/metrics", allowQueries(http.MethodGet, a.metrics))
+	mux.HandleFunc("/api/v1/pairs/{id}/files", allowQueries(http.MethodGet, a.pairFiles))
+	mux.HandleFunc("/api/v1/pairs/{id}/files/history", allowQueries(http.MethodGet, a.fileHistory))
+	mux.HandleFunc("/api/v1/pairs/{id}/conflicts", allowQueries(http.MethodGet, a.conflicts))
+	mux.HandleFunc("/api/v1/conflicts", allowQueries(http.MethodGet, a.conflicts))
+	mux.HandleFunc("/api/v1/conflicts/{id}", requireMethod(http.MethodGet, a.conflict))
+	mux.HandleFunc("/api/v1/conflicts/{id}/diff", requireMethod(http.MethodGet, a.conflictDiff))
+	mux.HandleFunc("/api/v1/conflicts/{id}/review", requireMethod(http.MethodPut, a.reviewConflict))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusNotFound, "not_found", "Endpoint not found")
 	})
@@ -132,6 +154,16 @@ func writeOperationProblem(w http.ResponseWriter, err error) {
 }
 
 func requireMethod(method string, next http.HandlerFunc) http.HandlerFunc {
+	return allowQueries(method, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" || r.URL.ForceQuery {
+			writeProblem(w, http.StatusBadRequest, "invalid_query", "This endpoint does not accept query parameters")
+			return
+		}
+		next(w, r)
+	})
+}
+
+func allowQueries(method string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != method {
 			w.Header().Set("Allow", method)

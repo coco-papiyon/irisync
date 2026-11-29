@@ -30,11 +30,12 @@ type operations struct {
 	serial uint64
 	items  map[string]operation
 	order  []string
+	record func(operation)
 }
 
-func newOperations(ctx context.Context, epoch string) *operations {
+func newOperations(ctx context.Context, epoch string, record func(operation)) *operations {
 	q := &operations{ctx: ctx, queue: make(chan workItem, 64), done: make(chan struct{}),
-		epoch: epoch, items: make(map[string]operation)}
+		epoch: epoch, items: make(map[string]operation), record: record}
 	go q.run()
 	return q
 }
@@ -98,12 +99,16 @@ func (q *operations) run() {
 }
 
 func (q *operations) finish(id string, err error) {
+	op, _ := q.get(id)
+	op.State = "succeeded"
 	if err != nil {
 		_, p := operationProblem(err)
-		q.set(id, "failed", &p)
-	} else {
-		q.set(id, "succeeded", nil)
+		op.State, op.Error = "failed", &p
 	}
+	if q.record != nil {
+		q.record(op)
+	}
+	q.set(id, op.State, op.Error)
 }
 
 func (q *operations) set(id, status string, reason *problem) {

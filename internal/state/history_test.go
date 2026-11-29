@@ -23,6 +23,12 @@ func TestHistoryRetentionPreservesAuditAndMetrics(t *testing.T) {
 		Details: TransferDetails{RootIdentity: "root", Direction: "local-to-remote", Expected: content, Destination: &old,
 			Conflict: "initial_difference", TemporaryName: ".irisync-transfer-temp", RecoveryName: ".irisync-transfer-proof"}}
 	must(t, store.BeginTransfer(ctx, a))
+	const historicalDiff = "--- A\n+++ B\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+	must(t, store.SaveConflictDiff(ctx, a.ID, "", historicalDiff))
+	unconfirmed, err := store.ConflictDiff(ctx, a.ID)
+	if err != nil || unconfirmed.Available || unconfirmed.Reason != "snapshot_unavailable" {
+		t.Fatalf("unconfirmed difference exposed: %+v %v", unconfirmed, err)
+	}
 	must(t, store.PermitTransfer(ctx, a.ID))
 	must(t, store.RequireTransferVerification(ctx, id, attempt))
 	confirmation := ConfirmedResult{QueueID: id, Attempt: attempt, TransferAttemptID: a.ID, Baseline: content}
@@ -63,5 +69,13 @@ func TestHistoryRetentionPreservesAuditAndMetrics(t *testing.T) {
 	if err != nil || len(conflicts) != 2 || conflicts[0].Reason != "kind_mismatch" ||
 		conflicts[1].Reason != "initial_difference" || conflicts[1].Generation == 0 {
 		t.Fatalf("conflicts: %+v %v", conflicts, err)
+	}
+	diff, err := reader.ConflictDiff(ctx, a.ID)
+	if err != nil || !diff.Available || diff.Diff != historicalDiff {
+		t.Fatalf("archived difference: %+v %v", diff, err)
+	}
+	files, err := reader.PairFiles(ctx, "pair", conflicts[1].Generation, "", 10)
+	if err != nil || len(files) != 1 || files[0].Path != "file" || files[0].Baseline == nil {
+		t.Fatalf("archived file list: %+v %v", files, err)
 	}
 }
