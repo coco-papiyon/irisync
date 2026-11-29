@@ -86,6 +86,20 @@ type idPage[T any] struct {
 	NextBefore int64 `json:"next_before,omitempty"`
 }
 
+func readPage[T, C any](start C, limit int, load func(C, int) ([]T, error), cursor func(T) C) ([]T, C, error) {
+	var next C
+	items, err := load(start, limit)
+	if err != nil || len(items) < limit {
+		return items, next, err
+	}
+	last := cursor(items[len(items)-1])
+	following, err := load(last, 1)
+	if len(following) > 0 {
+		next = last
+	}
+	return items, next, err
+}
+
 func (a *API) events(w http.ResponseWriter, r *http.Request) {
 	q, ok := parseHistoryQuery(w, r, "pair", "before", "limit", "kind")
 	if !ok {
@@ -95,8 +109,9 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 	if q.kind == "operation" {
 		load = a.backend.Store.OperationHistory
 	}
-	events, err := load(r.Context(), q.pair, q.before, q.limit)
-	writeEvents(w, events, err, q.limit)
+	writeEvents(w, q, func(before int64, limit int) ([]state.Event, error) {
+		return load(r.Context(), q.pair, before, limit)
+	})
 }
 
 func (a *API) fileHistory(w http.ResponseWriter, r *http.Request) {
@@ -104,20 +119,18 @@ func (a *API) fileHistory(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	events, err := a.backend.Store.FileHistory(r.Context(), r.PathValue("id"), q.path, q.before, q.limit)
-	writeEvents(w, events, err, q.limit)
+	writeEvents(w, q, func(before int64, limit int) ([]state.Event, error) {
+		return a.backend.Store.FileHistory(r.Context(), r.PathValue("id"), q.path, before, limit)
+	})
 }
 
-func writeEvents(w http.ResponseWriter, events []state.Event, err error, limit int) {
+func writeEvents(w http.ResponseWriter, q historyQuery, load func(int64, int) ([]state.Event, error)) {
+	events, next, err := readPage(q.before, q.limit, load, func(event state.Event) int64 { return event.ID })
 	if err != nil {
 		writeOperationProblem(w, err)
 		return
 	}
-	page := idPage[state.Event]{Items: events}
-	if len(events) == limit {
-		page.NextBefore = events[len(events)-1].ID
-	}
-	writeJSON(w, http.StatusOK, page)
+	writeJSON(w, http.StatusOK, idPage[state.Event]{Items: events, NextBefore: next})
 }
 
 func (a *API) metrics(w http.ResponseWriter, r *http.Request) {
@@ -145,7 +158,9 @@ func (a *API) pairFiles(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	files, err := a.backend.Store.PairFiles(r.Context(), pair, q.generation, q.after, q.limit)
+	files, next, err := readPage(q.after, q.limit, func(after string, limit int) ([]state.PairFile, error) {
+		return a.backend.Store.PairFiles(r.Context(), pair, q.generation, after, limit)
+	}, func(file state.PairFile) string { return file.Path })
 	if errors.Is(err, state.ErrUnknownGeneration) {
 		writeProblem(w, http.StatusNotFound, "unknown_generation", "Pair generation not found")
 		return
@@ -157,10 +172,7 @@ func (a *API) pairFiles(w http.ResponseWriter, r *http.Request) {
 	page := struct {
 		Items     []state.PairFile `json:"items"`
 		NextAfter string           `json:"next_after,omitempty"`
-	}{Items: files}
-	if len(files) == q.limit {
-		page.NextAfter = files[len(files)-1].Path
-	}
+	}{Items: files, NextAfter: next}
 	writeJSON(w, http.StatusOK, page)
 }
 
@@ -177,16 +189,14 @@ func (a *API) conflicts(w http.ResponseWriter, r *http.Request) {
 	if pair == "" {
 		pair = q.pair
 	}
-	items, err := a.backend.Store.Conflicts(r.Context(), pair, q.before, q.limit)
+	items, next, err := readPage(q.before, q.limit, func(before int64, limit int) ([]state.ConflictHistory, error) {
+		return a.backend.Store.Conflicts(r.Context(), pair, before, limit)
+	}, func(conflict state.ConflictHistory) int64 { return conflict.ID })
 	if err != nil {
 		writeOperationProblem(w, err)
 		return
 	}
-	page := idPage[state.ConflictHistory]{Items: items}
-	if len(items) == q.limit {
-		page.NextBefore = items[len(items)-1].ID
-	}
-	writeJSON(w, http.StatusOK, page)
+	writeJSON(w, http.StatusOK, idPage[state.ConflictHistory]{Items: items, NextBefore: next})
 }
 
 func writeConflictResponse(w http.ResponseWriter, data any, err error) {
