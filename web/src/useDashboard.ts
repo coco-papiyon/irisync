@@ -1,0 +1,254 @@
+import { createParser } from 'eventsource-parser'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { APIError, request } from './api'
+import type { Action, Operation, Snapshot } from './api'
+
+type Connection = 'loading' | 'online' | 'offline' | 'auth'
+type Notice = {
+  action: Action
+  state: 'sending' | Operation['state'] | 'expired' | 'unknown'
+  operationID?: string
+  code?: string
+}
+
+function delay(ms: number, signal: AbortSignal) {
+  return new Promise<void>(resolve => {
+    if (signal.aborted) return resolve()
+    const finish = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    signal.addEventListener('abort', finish, { once: true })
+  })
+}
+
+function pending(state: Notice['state']) {
+  return state === 'queued' || state === 'running' || state === 'sending'
+}
+
+const actionKind = (action: Action) => action === 'immediate' ? 'stop' : action
+
+export function useDashboard() {
+  const snapshot = ref<Snapshot | null>(null)
+  const connection = ref<Connection>('loading')
+  const invalidToken = ref(false)
+  const selectedID = ref('')
+  const notices = ref(new Map<string, Map<Action, Notice>>())
+  const selected = computed(() => snapshot.value?.pairs.find(pair => pair.id === selectedID.value))
+  const selectedNotices = computed(() => [...(notices.value.get(selectedID.value)?.values() ?? [])])
+  let token = ''
+  let session: AbortController | undefined
+
+  function apply(value: Snapshot) {
+    snapshot.value = value
+    for (const id of notices.value.keys()) {
+      if (!value.pairs.some(pair => pair.id === id)) notices.value.delete(id)
+    }
+    if (!value.pairs.some(pair => pair.id === selectedID.value)) {
+      selectedID.value = value.pairs[0]?.id ?? ''
+    }
+  }
+
+  function requireToken(active: AbortController) {
+    if (session !== active || active.signal.aborted) return
+    invalidToken.value = token !== ''
+    token = ''
+    active.abort()
+    snapshot.value = null
+    selectedID.value = ''
+    for (const actions of notices.value.values()) {
+      for (const [action, notice] of actions) {
+        if (!pending(notice.state)) actions.delete(action)
+      }
+    }
+    connection.value = 'auth'
+  }
+
+  async function connect(active: AbortController) {
+    let retry = 1000
+    while (!active.signal.aborted) {
+      const attempt = new AbortController()
+      const signal = AbortSignal.any([active.signal, attempt.signal])
+      let watchdog: ReturnType<typeof setTimeout> | undefined
+      const renewDeadline = () => {
+        clearTimeout(watchdog)
+        watchdog = setTimeout(() => attempt.abort(), 45_000)
+      }
+      renewDeadline()
+      try {
+        const status = await request('status', token, signal)
+        const initial: Snapshot = await status.json()
+        if (signal.aborted) continue
+        apply(initial)
+        const events = await request('stream', token, signal, { headers: { Accept: 'text/event-stream' } })
+        if (!events.body || !events.headers.get('Content-Type')?.startsWith('text/event-stream')) {
+          throw new Error('Unexpected stream response')
+        }
+
+        const parser = createParser({
+          onEvent(event) {
+            if (event.event === 'snapshot' && !signal.aborted) {
+              apply(JSON.parse(event.data) as Snapshot)
+              connection.value = 'online'
+              retry = 1000
+            }
+          },
+        })
+        const reader = events.body.pipeThrough(new TextDecoderStream()).getReader()
+        try {
+          while (!signal.aborted) {
+            const { done, value } = await reader.read()
+            if (done) break
+            renewDeadline()
+            parser.feed(value)
+          }
+        } finally {
+          await reader.cancel().catch(() => {})
+          reader.releaseLock()
+        }
+      } catch (error) {
+        if (error instanceof APIError && error.status === 401) requireToken(active)
+      } finally {
+        clearTimeout(watchdog)
+        attempt.abort()
+      }
+      if (!active.signal.aborted) {
+        connection.value = 'offline'
+        await delay(retry, active.signal)
+        retry = Math.min(retry * 2, 15_000)
+      }
+    }
+  }
+
+  function start(value: string) {
+    session?.abort()
+    token = value
+    invalidToken.value = false
+    connection.value = snapshot.value ? 'offline' : 'loading'
+    const active = new AbortController()
+    session = active
+    void connect(active)
+    for (const [pair, actions] of notices.value) {
+      for (const [action, notice] of actions) {
+        if (notice.operationID) {
+          void follow(pair, action, notice.operationID, actions, active)
+        } else if (notice.state === 'sending') {
+          actions.set(action, { action, state: 'unknown' })
+        }
+      }
+    }
+  }
+
+  function stop() {
+    session?.abort()
+  }
+
+  function resume(event: PageTransitionEvent) {
+    if (event.persisted && connection.value !== 'auth') start(token)
+  }
+
+  onMounted(() => {
+    start('')
+    window.addEventListener('pagehide', stop)
+    window.addEventListener('pageshow', resume)
+  })
+  onUnmounted(() => {
+    window.removeEventListener('pagehide', stop)
+    window.removeEventListener('pageshow', resume)
+    stop()
+    token = ''
+  })
+
+  function isPending(pair: string, action: Action) {
+    const kind = actionKind(action)
+    const local = notices.value.get(pair)
+    return [...(local?.values() ?? [])].some(notice => actionKind(notice.action) === kind && pending(notice.state)) ||
+      (snapshot.value?.operations.some(op => op.pair_id === pair && op.kind === kind && pending(op.state)) ?? false)
+  }
+
+  function allowed(pair: string, action: Action) {
+    const current = snapshot.value?.pairs.find(item => item.id === pair)
+    if (!current || connection.value !== 'online' || isPending(pair, action)) return false
+    if (action === 'start') return current.desired_state === 'stopped' || current.actual_state === 'error'
+    if (action === 'stop') return current.desired_state === 'running'
+    if (action === 'immediate') return current.desired_state === 'running' || current.actual_state === 'stopping'
+    return current.desired_state === 'running' && current.actual_state === 'running' && current.connection_state === 'connected'
+  }
+
+  async function run(pair: string, action: Action) {
+    const active = session
+    if (!active || active.signal.aborted || !allowed(pair, action)) return
+
+    if (!notices.value.has(pair)) notices.value.set(pair, new Map())
+    const actions = notices.value.get(pair)!
+    actions.set(action, { action, state: 'sending' })
+    const kind = actionKind(action)
+    const body = kind === 'stop' ? JSON.stringify({ immediate: action === 'immediate' }) : undefined
+    try {
+      const response = await request('pairs/' + encodeURIComponent(pair) + '/' + kind, token,
+        AbortSignal.any([active.signal, AbortSignal.timeout(15_000)]), {
+          method: 'POST',
+          headers: body ? { 'Content-Type': 'application/json' } : undefined,
+          body,
+        })
+      if (response.status !== 202) throw new Error('Unexpected operation response')
+      const operation: Operation = await response.json()
+      if (active.signal.aborted || notices.value.get(pair) !== actions) return
+      actions.set(action, operationNotice(action, operation))
+      if (pending(operation.state)) void follow(pair, action, operation.id, actions, active)
+    } catch (error) {
+      if (active.signal.aborted || notices.value.get(pair) !== actions) return
+      if (error instanceof APIError && error.status === 401) {
+        actions.delete(action)
+        requireToken(active)
+      } else {
+        actions.set(action, error instanceof APIError
+          ? { action, state: 'failed', code: error.code }
+          : { action, state: 'unknown' })
+      }
+    }
+  }
+
+  function operationNotice(action: Action, operation: Operation): Notice {
+    return { action, state: operation.state, code: operation.error?.code,
+      operationID: pending(operation.state) ? operation.id : undefined }
+  }
+
+  async function follow(pair: string, action: Action, id: string, actions: Map<Action, Notice>, active: AbortController) {
+    const isCurrent = () => !active.signal.aborted && notices.value.get(pair) === actions
+    const latest = () => snapshot.value?.operations.find(item => item.id === id)
+    while (isCurrent()) {
+      await delay(750, active.signal)
+      if (!isCurrent()) return
+      const saved = latest()
+      if (saved && !pending(saved.state)) {
+        actions.set(action, operationNotice(action, saved))
+        return
+      }
+      if (connection.value !== 'online') continue
+      try {
+        const response = await request('operations/' + encodeURIComponent(id), token,
+          AbortSignal.any([active.signal, AbortSignal.timeout(15_000)]))
+        const operation: Operation = await response.json()
+        if (!isCurrent()) return
+        actions.set(action, operationNotice(action, operation))
+        if (!pending(operation.state)) return
+      } catch (error) {
+        if (!isCurrent()) return
+        if (error instanceof APIError && error.status === 401) {
+          requireToken(active)
+          return
+        }
+        if (error instanceof APIError && error.status === 404) {
+          const saved = latest()
+          actions.set(action, saved && !pending(saved.state) ? operationNotice(action, saved) : { action, state: 'expired' })
+          return
+        }
+      }
+    }
+  }
+
+  return { snapshot, connection, invalidToken, selected, selectedID, selectedNotices, authenticate: start, allowed, run }
+}
