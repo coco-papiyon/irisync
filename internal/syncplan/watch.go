@@ -129,9 +129,22 @@ func runWatchLoop(ctx context.Context, local, agent scan.Watch, filter scan.Filt
 			<-done
 		}
 	}()
-	start := func(selected func(string) bool) {
+	start := func(selected func(string) bool) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Prefer a failure already reported by either watcher over starting
+		// another write job, including the startup inventory's writes.
+		select {
+		case err := <-local.Errors:
+			return errors.Join(scan.ErrWatchRescan, err)
+		case err := <-agent.Errors:
+			return errors.Join(scan.ErrWatchRescan, err)
+		default:
+		}
 		active = true
 		go func() { report, err := run(workCtx, selected); done <- watchResult{report, err} }()
+		return nil
 	}
 	pending := changes{settings: settings, pending: make(map[string]window)}
 	add := func(change scan.Change, ok bool) error {
@@ -146,7 +159,12 @@ func runWatchLoop(ctx context.Context, local, agent scan.Watch, filter scan.Filt
 		}
 		return pending.add(time.Now(), change)
 	}
-	start(nil)
+	if err := start(nil); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	if !timer.Stop() {
@@ -200,7 +218,12 @@ func runWatchLoop(ctx context.Context, local, agent scan.Watch, filter scan.Filt
 			}
 		case <-tick:
 			tick = nil
-			start(pending.take(time.Now()))
+			if err := start(pending.take(time.Now())); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
 		}
 		if tick != nil && !timer.Stop() {
 			<-timer.C

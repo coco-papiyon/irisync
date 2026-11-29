@@ -1,12 +1,29 @@
 package syncplan
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/coco-papiyon/irisync/internal/config"
 	"github.com/coco-papiyon/irisync/internal/scan"
 )
+
+func TestWatchFailureBeforeStartupDoesNotDispatch(t *testing.T) {
+	failures := make(chan error, 1)
+	failure := errors.New("notification lost before startup")
+	failures <- failure
+	called := false
+	err := runWatchLoop(context.Background(), scan.Watch{Errors: failures}, scan.Watch{}, scan.Filter{}, config.Sync{}, nil,
+		func(context.Context, func(string) bool) (RunResult, error) {
+			called = true
+			return RunResult{}, nil
+		})
+	if called || !errors.Is(err, scan.ErrWatchRescan) || !errors.Is(err, failure) {
+		t.Fatalf("startup dispatched after watch loss: called=%t error=%v", called, err)
+	}
+}
 
 func TestChangeDeadlinesAndSubtreeSelection(t *testing.T) {
 	at := time.Unix(1700000000, 0)

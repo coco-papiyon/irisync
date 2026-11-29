@@ -213,6 +213,14 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 		if _, found, err := store.Baseline(ctx, pair.ID, name); err != nil || found {
 			t.Fatalf("pre-recovery baseline: %t %v", found, err)
 		}
+		excluded := pair
+		excluded.Exclude = []string{name}
+		if result, err := e.Recover(ctx, excluded, r.ID); err == nil || result != TransferVerify {
+			t.Fatalf("recovery of excluded path: %s %v", result, err)
+		}
+		if _, found, err := store.Baseline(ctx, pair.ID, name); err != nil || found {
+			t.Fatalf("excluded recovery advanced baseline: %t %v", found, err)
+		}
 		result, err := e.Recover(ctx, pair, r.ID)
 		if err != nil || result != TransferApplied {
 			t.Fatalf("recover: %s %v", result, err)

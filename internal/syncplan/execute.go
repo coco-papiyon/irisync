@@ -316,6 +316,13 @@ func (e Executor) Recover(ctx context.Context, pair config.Pair, id string) (Tra
 	if !found || a.PairID != pair.ID {
 		return TransferVerify, errors.New("transfer attempt not found for configured pair")
 	}
+	filter, err := scan.NewFilter(pair.Exclude)
+	if err != nil {
+		return TransferVerify, err
+	}
+	if filter.Excludes(a.Path) {
+		return TransferVerify, errors.New("transfer path is excluded by the current pair configuration")
+	}
 	defer lockPath(pair.ID, a.Path)()
 	return e.recover(ctx, pair, id)
 }
