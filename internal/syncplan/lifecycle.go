@@ -73,6 +73,7 @@ type pairRun struct {
 	files       *workLimit
 	record      func(state.Event, state.Counters)
 	manual      chan chan error
+	manualOpen  bool // Protected by gate.
 }
 
 // admit serializes the start of a job with the accepted stop request.
@@ -159,8 +160,16 @@ var ErrPairNotReady = errors.New("pair is not ready for a manual scan")
 func (m *PairManager) CheckManualScan(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, err := m.manualPair(id)
-	return err
+	run, err := m.manualPair(id)
+	if err != nil {
+		return err
+	}
+	run.gate.Lock()
+	defer run.gate.Unlock()
+	if !run.manualOpen {
+		return ErrPairNotReady
+	}
+	return nil
 }
 
 func (m *PairManager) manualPair(id string) (*pairRun, error) {
@@ -183,6 +192,11 @@ func (m *PairManager) RequestScan(id string) (func(context.Context) error, error
 	if err != nil {
 		return nil, err
 	}
+	run.gate.Lock()
+	defer run.gate.Unlock()
+	if !run.manualOpen || run.draining.Err() != nil {
+		return nil, ErrPairNotReady
+	}
 	result := make(chan error, 1)
 	select {
 	case run.manual <- result:
@@ -193,7 +207,7 @@ func (m *PairManager) RequestScan(id string) (func(context.Context) error, error
 		select {
 		case err := <-result:
 			return err
-		case <-run.ctx.Done():
+		case <-run.draining.Done():
 			select {
 			case err := <-result:
 				return err
@@ -204,6 +218,20 @@ func (m *PairManager) RequestScan(id string) (func(context.Context) error, error
 			return ctx.Err()
 		}
 	}, nil
+}
+
+func (r *pairRun) closeManualScans() {
+	r.gate.Lock()
+	defer r.gate.Unlock()
+	r.manualOpen = false
+	for {
+		select {
+		case result := <-r.manual:
+			result <- ErrPairNotReady
+		default:
+			return
+		}
+	}
 }
 
 // SetStartup changes policy for a future startup without requesting a start or stop.

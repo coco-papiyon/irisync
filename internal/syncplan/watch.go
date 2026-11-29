@@ -481,7 +481,15 @@ func runPairWatchLoop(ctx context.Context, control *pairRun, local, agent scan.W
 	var flight map[string]window
 	var flightRetries map[string]time.Time
 	var manualNext, manualCurrent chan error
+	if control != nil {
+		control.gate.Lock()
+		control.manualOpen = true
+		control.gate.Unlock()
+	}
 	defer func() {
+		if control != nil {
+			control.closeManualScans()
+		}
 		if manualNext != nil {
 			manualNext <- ErrPairNotReady
 		}
