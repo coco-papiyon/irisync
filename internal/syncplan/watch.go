@@ -298,7 +298,7 @@ func (e Executor) runPair(control *pairRun, pair config.Pair, pending changes, s
 						result.err = err
 					} else {
 						initialComplete = saved.InitialSyncCompletedAt != nil
-						result.recheck = !initialComplete && job.mode == watchApply && result.report.Applied > 0 && result.report.Unresolved == 0
+						result.recheck = result.recheck || (!initialComplete && job.mode == watchApply && result.report.Applied > 0 && result.report.Unresolved == 0)
 					}
 				}
 				return result

@@ -389,8 +389,10 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 		defer cancel()
 		settings := testChanges().settings
 		settings.FullScanInterval = time.Hour
+		held := settings
+		held.MinDelay, held.MaxDelay = time.Hour, time.Hour
 		performance := config.Performance{MaxConcurrentPairs: 1, MaxTransfersPerPair: 2}
-		manager, err := NewPairManager(ctx, e, []config.Pair{pair}, settings, performance, nil, nil)
+		manager, err := NewPairManager(ctx, e, []config.Pair{pair}, held, performance, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -420,10 +422,37 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 		active := readRun()
 		invalid := pair
 		invalid.RemotePath = filepath.Join(base, "unauthorized")
-		if err := manager.Reload([]config.Pair{invalid}, settings, performance); err == nil || readRun() != active {
+		if err := manager.Reload([]config.Pair{invalid}, held, performance); err == nil || readRun() != active {
 			t.Fatalf("invalid candidate changed running pair: %v", err)
 		}
-		unchanged := pair
+		// Existing sessions have already loaded their policy. Reject new watches
+		// while checking an exclusion-only reload against the same endpoint.
+		denied, err := json.Marshal([]remote.TransferRule{{Pair: pair.ID, Root: agent, Ledger: agentLedger,
+			Directions: []remote.Direction{remote.Download}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(policy, denied, 0600); err != nil {
+			t.Fatal(err)
+		}
+		exclusions := pair
+		exclusions.Exclude = []string{"**/*.tmp"}
+		reloadErr := manager.Reload([]config.Pair{exclusions}, held, performance)
+		if err := os.WriteFile(policy, rules, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if reloadErr == nil || readRun() != active {
+			t.Fatalf("unavailable candidate watch changed running pair: %v", reloadErr)
+		}
+		if err := manager.Reload([]config.Pair{exclusions}, held, performance); err != nil || readRun() == active {
+			t.Fatalf("valid exclusions did not rebuild the watch: %v", err)
+		}
+		active = readRun()
+		waitFor("watch with the new exclusions", func() bool {
+			status, err := manager.Status(pair.ID)
+			return err == nil && status[0].Phase == "watching"
+		})
+		unchanged := exclusions
 		unchanged.Startup = config.Stop
 		if err := manager.Reload([]config.Pair{unchanged}, settings, performance); err != nil || readRun() != active {
 			t.Fatalf("live option changed the watch: %v", err)
@@ -438,7 +467,7 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 			return err == nil && bytes.Equal(data, content)
 		}
 		waitFor("transfer after rejected reload", func() bool { return contains(agent) })
-		alias := pair
+		alias := unchanged
 		alias.SSH.Host = "alternative-fixture"
 		if err := manager.Reload([]config.Pair{alias}, settings, performance); err != nil {
 			t.Fatal(err)

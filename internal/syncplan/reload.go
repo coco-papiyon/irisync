@@ -21,6 +21,7 @@ type pairReload struct {
 	roots    state.PairRoots
 	desired  state.Desired
 	verify   bool
+	probe    bool
 	archive  bool
 	rebuild  bool
 	active   bool
@@ -123,6 +124,7 @@ func (m *PairManager) planReload(pairs []config.Pair) (reloadPlan, error) {
 			item.desired, item.verify = RequestedState(pair.Startup, saved.Desired), true
 		}
 		item.roots = item.known
+		item.probe = item.verify || (item.rebuild && item.active)
 		plan.refreshRoots = plan.refreshRoots || item.verify
 		plan.pairs = append(plan.pairs, item)
 	}
@@ -160,19 +162,22 @@ func inspectPairRoots(ctx context.Context, pair config.Pair) (state.PairRoots, e
 	if !roots.Valid() {
 		return state.PairRoots{}, errors.New("missing synchronization root identity")
 	}
+	if err := errors.Join(watchFailure(local), watchFailure(agent)); err != nil {
+		return state.PairRoots{}, err
+	}
 	return roots, nil
 }
 
 func (m *PairManager) checkReloadRoots(plan *reloadPlan) error {
-	if !plan.refreshRoots {
-		return nil
-	}
 	for i := range plan.pairs {
 		item := &plan.pairs[i]
-		if item.verify || !item.roots.Valid() {
+		if item.probe || (plan.refreshRoots && !item.roots.Valid()) {
 			roots, err := inspectPairRoots(m.ctx, item.config)
 			if err != nil {
 				return fmt.Errorf("validate roots for pair %q: %w", item.config.ID, err)
+			}
+			if !item.verify && item.known.Valid() && !sameRootLocations(item.known, roots) {
+				return fmt.Errorf("pair %q: %w", item.config.ID, errPairRootsChanged)
 			}
 			item.roots = roots
 		}
@@ -202,6 +207,9 @@ func (m *PairManager) checkReloadRoots(plan *reloadPlan) error {
 			}
 		}
 	}
+	if !plan.refreshRoots {
+		return nil
+	}
 	return validateReloadTopology(plan.pairs)
 }
 
@@ -228,7 +236,7 @@ func (m *PairManager) finishReload(plan reloadPlan, settings config.Sync, perfor
 		return err
 	}
 	for _, item := range plan.pairs {
-		if !item.verify {
+		if !item.probe {
 			continue
 		}
 		roots, err := inspectPairRoots(m.ctx, item.config)
@@ -310,7 +318,10 @@ func (m *PairManager) applyReload(plan reloadPlan, settings config.Sync, perform
 			pair.pending = newChanges(settings)
 		}
 		if item.verify {
-			pair.known, pair.expected = item.roots, item.roots
+			pair.known = item.roots
+		}
+		if item.probe {
+			pair.expected = item.roots
 		}
 		pair.reloading = false
 		next[item.config.ID] = pair
