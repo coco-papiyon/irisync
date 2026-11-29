@@ -59,8 +59,10 @@ func (s *Store) PairRoots(ctx context.Context, id string) (PairRoots, error) {
 	return roots, nil
 }
 
-func (s *Store) CheckPairCanArchive(ctx context.Context, id string) error {
-	return checkPairCanArchive(ctx, s.db, id)
+// A connected worker may finish its claimed jobs while a reload drains it.
+// The archive transaction checks all attempts again after the drain.
+func (s *Store) CheckPairCanArchive(ctx context.Context, id string, drainActive bool) error {
+	return checkPairCanArchive(ctx, s.db, id, drainActive)
 }
 
 func (s *Store) PairHasHistory(ctx context.Context, id string) (bool, error) {
@@ -75,9 +77,14 @@ func (s *Store) PairHasHistory(ctx context.Context, id string) (bool, error) {
 	return found, err
 }
 
-func checkPairCanArchive(ctx context.Context, db rowQuerier, id string) error {
+func checkPairCanArchive(ctx context.Context, db rowQuerier, id string, drainActive bool) error {
 	var pending bool
-	err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM transfer_attempts WHERE pair_id=? AND (phase!='confirmed' OR cleanup_pending!=0))", id).Scan(&pending)
+	err := db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM transfer_attempts AS attempt
+		LEFT JOIN sync_queue AS queue ON queue.id=attempt.queue_id AND queue.attempts=attempt.attempt
+		WHERE attempt.pair_id=? AND (attempt.phase!='confirmed' OR attempt.cleanup_pending!=0)
+		  AND (NOT ? OR (attempt.phase!='confirmed' AND coalesce(queue.status,'')!='running'))
+	)`, id, drainActive).Scan(&pending)
 	if err == nil && pending {
 		return ErrPairTransferPending
 	}
@@ -121,7 +128,7 @@ func (s *Store) ApplyPairConfig(ctx context.Context, changes []PairConfigChange)
 }
 
 func archivePair(ctx context.Context, tx *sql.Tx, id string) error {
-	if err := checkPairCanArchive(ctx, tx, id); err != nil {
+	if err := checkPairCanArchive(ctx, tx, id, false); err != nil {
 		return err
 	}
 	var revision int64

@@ -2,7 +2,9 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,6 +12,26 @@ import (
 
 	"github.com/coco-papiyon/irisync/internal/scan"
 )
+
+func TestRootBindingMigrationPreservesVersion3State(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "version3.sqlite")
+	old, err := sql.Open("sqlite", path)
+	must(t, err)
+	defer old.Close()
+	_, err = old.ExecContext(ctx, schemaV1+schemaV2+schemaV3+fmt.Sprintf("PRAGMA application_id=%d; PRAGMA user_version=3;", applicationID))
+	must(t, err)
+	_, err = old.ExecContext(ctx, "INSERT INTO pair_runtime_state(pair_id,desired_state) VALUES ('pair','running')")
+	must(t, err)
+	must(t, old.Close())
+	store := openTestStore(t, ctx, path)
+	saved, err := store.Pair(ctx, "pair")
+	if err != nil || saved.Desired != Running {
+		t.Fatalf("migration lost the desired state: %+v %v", saved, err)
+	}
+	_, err = store.PairRoots(ctx, "pair")
+	must(t, err)
+}
 
 func TestPairRootReplacementArchivesStateAtomically(t *testing.T) {
 	ctx := context.Background()
@@ -42,10 +64,15 @@ func TestPairRootReplacementArchivesStateAtomically(t *testing.T) {
 	must(t, store.BeginTransfer(ctx, TransferAttempt{ID: "pending", QueueID: id, Attempt: attempt, PairID: "second", Path: "uncertain",
 		Details: TransferDetails{RootIdentity: "old", Direction: "a-to-b", TemporaryName: ".irisync-transfer-temporary", RecoveryName: ".irisync-transfer-receipt",
 			Expected: File{Kind: "file", ModTime: now}}}))
+	must(t, store.CheckPairCanArchive(ctx, "second", true))
 	change := PairConfigChange{ID: "first", Roots: replacement, Desired: Running, Archive: true}
 	err = store.ApplyPairConfig(ctx, []PairConfigChange{change, {ID: "second", Roots: replacement, Desired: Stopped, Archive: true}})
 	if !errors.Is(err, ErrPairTransferPending) {
 		t.Fatalf("archive with unverified transfer: %v", err)
+	}
+	must(t, store.RequireTransferVerification(ctx, id, attempt))
+	if err := store.CheckPairCanArchive(ctx, "second", true); !errors.Is(err, ErrPairTransferPending) {
+		t.Fatalf("connected pair would drain a verification-only attempt: %v", err)
 	}
 	roots, err := store.PairRoots(ctx, "first")
 	if err != nil || !roots.SameDirectories(old) {

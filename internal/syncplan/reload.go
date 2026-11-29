@@ -23,6 +23,7 @@ type pairReload struct {
 	verify   bool
 	archive  bool
 	rebuild  bool
+	active   bool
 }
 
 type reloadPlan struct {
@@ -104,6 +105,7 @@ func (m *PairManager) planReload(pairs []config.Pair) (reloadPlan, error) {
 		item := pairReload{config: pair, current: m.pairs[pair.ID]}
 		if old := item.current; old != nil {
 			item.previous, item.known, item.desired = old.config, old.known, old.status.Desired
+			item.active = old.run != nil && old.status.Connection == "connected"
 			item.verify = !sameEndpoints(old.config, pair) || errors.Is(old.err, errPairRootsChanged)
 			item.rebuild = item.verify || !slices.Equal(old.config.Exclude, pair.Exclude)
 			if item.rebuild {
@@ -194,7 +196,7 @@ func (m *PairManager) checkReloadRoots(plan *reloadPlan) error {
 			}
 			item.archive = hasHistory || known.Valid()
 			if item.archive {
-				if err := m.executor.Store.CheckPairCanArchive(m.ctx, item.config.ID); err != nil {
+				if err := m.executor.Store.CheckPairCanArchive(m.ctx, item.config.ID, item.active); err != nil {
 					return fmt.Errorf("pair %q: %w", item.config.ID, err)
 				}
 			}
