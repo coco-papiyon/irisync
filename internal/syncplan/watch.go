@@ -355,7 +355,7 @@ func supervisePairWatch(ctx context.Context, control *pairRun, initial watchJobM
 	run func(context.Context, string, string, watchJob) watchResult) error {
 	var localID, agentID string
 	var failed int
-	var disconnected bool
+	var outage string
 	waitCtx := ctx
 	if control != nil {
 		waitCtx = control.draining
@@ -376,11 +376,15 @@ func supervisePairWatch(ctx context.Context, control *pairRun, initial watchJobM
 				if err == nil {
 					err = runPairWatchLoop(watchCtx, control, local, agent, filter, pending, initial, func(result RunResult) {
 						failed = 0
-						if disconnected {
+						if outage != "" {
 							if control.record != nil {
-								control.record(state.Event{Kind: "ssh", Outcome: "reconnected"}, state.Counters{Reconnects: 1})
+								outcome, counters := "connected", state.Counters{}
+								if outage == "disconnected" {
+									outcome, counters.Reconnects = "reconnected", 1
+								}
+								control.record(state.Event{Kind: "ssh", Outcome: outcome}, counters)
 							}
-							disconnected = false
+							outage = ""
 						}
 						if control != nil {
 							control.update("running", "watching", "connected")
@@ -409,11 +413,14 @@ func supervisePairWatch(ctx context.Context, control *pairRun, initial watchJobM
 		}
 		if !overflow {
 			control.update("starting", "none", "reconnecting")
-			if !disconnected {
-				if control.record != nil {
-					control.record(state.Event{Kind: "ssh", Outcome: "disconnected", ErrorCode: errorCode(err)}, state.Counters{Errors: 1})
+			if outage == "" {
+				outage = "connect_failed"
+				if localID != "" {
+					outage = "disconnected"
 				}
-				disconnected = true
+				if control.record != nil {
+					control.record(state.Event{Kind: "ssh", Outcome: outage, ErrorCode: errorCode(err)}, state.Counters{Errors: 1})
+				}
 			}
 			limit := max(wait, time.Minute)
 			for i := 0; i < failed && wait < limit; i++ {

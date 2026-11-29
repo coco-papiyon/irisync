@@ -88,7 +88,8 @@ func (e Executor) recordConflict(ctx context.Context, pair string, d Decision) {
 }
 
 func (e Executor) recordFile(ctx context.Context, pair, path string, queueID int64, outcome TransferOutcome, err error) {
-	if outcome == TransferApplied && err == nil || errors.Is(err, context.Canceled) {
+	canceled := errors.Is(err, context.Canceled)
+	if (outcome == TransferApplied && err == nil) || (canceled && outcome != TransferVerify) {
 		return
 	}
 	if scan.ValidateRelativePath(path) != nil {
@@ -111,7 +112,7 @@ func (e Executor) recordFile(ctx context.Context, pair, path string, queueID int
 			ev.Outcome = "failed"
 		}
 	}
-	if err != nil {
+	if err != nil && !canceled {
 		delta.Errors = 1
 	}
 	e.record(ctx, ev, delta)
