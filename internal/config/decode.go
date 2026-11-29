@@ -12,6 +12,17 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func historyRetentionValue(node *yaml.Node, field string) (int, error) {
+	if err := requireType(node, yaml.ScalarNode, "!!int", field, "expected an integer from 0 to 3650"); err != nil {
+		return 0, err
+	}
+	var days int
+	if err := node.Decode(&days); err != nil || days < 0 || days > 3650 {
+		return 0, invalid(field, "expected an integer from 0 to 3650")
+	}
+	return days, nil
+}
+
 type decoder func(*yaml.Node, string) error
 type fields map[string]decoder
 

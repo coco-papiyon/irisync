@@ -46,7 +46,7 @@ func TestConfigDefaults(t *testing.T) {
 		MinDelay: 60 * time.Second, IdleDelay: 5 * time.Second, MaxDelay: 120 * time.Second,
 		MaxFileSize: 1 << 30, FullScanInterval: 30 * time.Minute, RetryInterval: 5 * time.Second,
 	}
-	if cfg.Sync != wantSync || cfg.HTTPListen != "127.0.0.1:8080" ||
+	if cfg.Sync != wantSync || cfg.HTTPListen != "127.0.0.1:8080" || cfg.HistoryRetentionDays != 30 ||
 		cfg.Performance != (Performance{MaxConcurrentPairs: 5, MaxTransfersPerPair: 2}) || len(cfg.Pairs) != 0 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}

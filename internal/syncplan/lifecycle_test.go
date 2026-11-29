@@ -110,6 +110,13 @@ func TestSSHReconnectWaitsForRecoveryScan(t *testing.T) {
 			defer cancel()
 			r := testPairRun(ctx)
 			defer r.cancel()
+			var disconnects, reconnects int64
+			r.record = func(event state.Event, delta state.Counters) {
+				if event.Outcome == "disconnected" {
+					disconnects++
+				}
+				reconnects += delta.Reconnects
+			}
 			pending := testChanges()
 			var opens int
 			var restored, applied bool
@@ -138,6 +145,13 @@ func TestSSHReconnectWaitsForRecoveryScan(t *testing.T) {
 				}
 				return watchResult{}
 			})
+			wantReconnects := int64(1)
+			if failRecovery {
+				wantReconnects = 0
+			}
+			if disconnects != 1 || reconnects != wantReconnects {
+				t.Fatalf("connection history: disconnects=%d reconnects=%d", disconnects, reconnects)
+			}
 			if failRecovery {
 				if !errors.Is(err, incomplete) || applied || opens != 3 {
 					t.Fatalf("unsafe recovery: error=%v applied=%v opens=%d", err, applied, opens)

@@ -291,6 +291,11 @@ func (e Executor) runPair(control *pairRun, pair config.Pair, pending changes, s
 					actual = "running"
 				}
 				control.update(actual, phase, "connected")
+				kind := "sync_watch"
+				if job.mode == watchDiscover || job.mode == watchRestore {
+					kind = "scan_watch"
+				}
+				finish := executor.startJob(ctx, pair.ID, kind)
 				result := executor.watchJob(ctx, options.pair, filter, job, options.sync, control.files)
 				if result.err == nil && !initialComplete {
 					saved, err := e.Store.Pair(job.scanCtx, pair.ID)
@@ -301,6 +306,7 @@ func (e Executor) runPair(control *pairRun, pair config.Pair, pending changes, s
 						result.recheck = result.recheck || (!initialComplete && job.mode == watchApply && result.report.Applied > 0 && result.report.Unresolved == 0)
 					}
 				}
+				finish(result.report, result.err)
 				return result
 			})
 		})
@@ -349,6 +355,7 @@ func supervisePairWatch(ctx context.Context, control *pairRun, initial watchJobM
 	run func(context.Context, string, string, watchJob) watchResult) error {
 	var localID, agentID string
 	var failed int
+	var disconnected bool
 	waitCtx := ctx
 	if control != nil {
 		waitCtx = control.draining
@@ -369,6 +376,12 @@ func supervisePairWatch(ctx context.Context, control *pairRun, initial watchJobM
 				if err == nil {
 					err = runPairWatchLoop(watchCtx, control, local, agent, filter, pending, initial, func(result RunResult) {
 						failed = 0
+						if disconnected {
+							if control.record != nil {
+								control.record(state.Event{Kind: "ssh", Outcome: "reconnected"}, state.Counters{Reconnects: 1})
+							}
+							disconnected = false
+						}
 						if control != nil {
 							control.update("running", "watching", "connected")
 						}
@@ -396,6 +409,12 @@ func supervisePairWatch(ctx context.Context, control *pairRun, initial watchJobM
 		}
 		if !overflow {
 			control.update("starting", "none", "reconnecting")
+			if !disconnected {
+				if control.record != nil {
+					control.record(state.Event{Kind: "ssh", Outcome: "disconnected", ErrorCode: errorCode(err)}, state.Counters{Errors: 1})
+				}
+				disconnected = true
+			}
 			limit := max(wait, time.Minute)
 			for i := 0; i < failed && wait < limit; i++ {
 				wait = nextReconnectDelay(wait, limit)

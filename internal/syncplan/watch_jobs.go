@@ -70,6 +70,7 @@ func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Fi
 		return result
 	}
 	for _, inv := range []scan.Inventory{local, agent} {
+		result.report.excluded += inv.ExcludedObservations
 		if !inv.Complete {
 			result.err = errors.New("watch inventory incomplete")
 			return result
@@ -94,7 +95,10 @@ func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Fi
 				return result
 			}
 		}
-		result.report, result.err = e.verifyWatchTransfers(ctx, pair, filter, job.control)
+		var recovered RunResult
+		recovered, result.err = e.verifyWatchTransfers(ctx, pair, filter, job.control)
+		result.report.Applied += recovered.Applied
+		result.report.Unresolved += recovered.Unresolved
 		if result.err != nil {
 			return result
 		}
@@ -151,6 +155,7 @@ func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Fi
 	if job.mode == watchDiscover || job.mode == watchRestore {
 		unchanged := true
 		for _, d := range plan {
+			e.recordConflict(scanCtx, pair.ID, d)
 			if d.Action != NoChange {
 				unchanged = false
 			}
@@ -191,6 +196,7 @@ func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Fi
 		}
 		q, queued := byPath[d.Path]
 		if !actionable(d) {
+			e.recordConflict(scanCtx, pair.ID, d)
 			result.report.Unresolved++
 			continue
 		}
@@ -421,6 +427,7 @@ func (e Executor) watchFile(ctx context.Context, pair config.Pair, job fileJob, 
 		if errors.Is(err, state.ErrQueueNotReady) {
 			return TransferReobserve, time.Time{}, nil
 		}
+		e.recordFile(ctx, pair.ID, d.Path, job.queue.ID, "", err)
 		return "", time.Time{}, err
 	}
 	outcome := TransferReobserve
@@ -433,6 +440,7 @@ func (e Executor) watchFile(ctx context.Context, pair config.Pair, job fileJob, 
 	default:
 		outcome, err = e.Execute(ctx, pair, d, prior, id, attempt)
 	}
+	e.recordFile(ctx, pair.ID, d.Path, id, outcome, err)
 	if outcome == TransferApplied || outcome == TransferVerify {
 		return outcome, time.Time{}, err
 	}

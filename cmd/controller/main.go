@@ -25,12 +25,16 @@ func run(args []string, stderr io.Writer) int {
 	if len(args) != 0 && args[0] == "scan-remote" {
 		return runRemoteScan(args[1:], os.Stdout, stderr)
 	}
+	if len(args) != 0 && isHistoryCommand(args[0]) {
+		return runHistoryCommand(args[0], args[1:], os.Stdout, stderr)
+	}
 	flags := flag.NewFlagSet("controller", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {
 		fmt.Fprintln(stderr, "Usage of controller:")
 		flags.PrintDefaults()
 		fmt.Fprintln(stderr, "  controller scan-remote --config <path> --pair <id>")
+		fmt.Fprintln(stderr, "  controller {history|metrics|conflicts} --state-db <path> [--pair <id>]")
 		fmt.Fprintln(stderr, "  controller sync-once --config <path> --pair <id> --ledger <directory>")
 		fmt.Fprintln(stderr, "  controller sync-watch --config <path> --ledger <directory> (--pair <id> | --startup) [--control-stdin]")
 	}

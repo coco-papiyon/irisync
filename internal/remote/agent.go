@@ -156,5 +156,5 @@ func sendScan(ctx context.Context, out io.Writer, result scan.Result) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return writeMessage(out, message{Type: "complete"})
+	return writeMessage(out, message{Type: "complete", ExcludedObservations: result.ExcludedObservations})
 }

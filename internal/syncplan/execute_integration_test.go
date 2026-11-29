@@ -300,6 +300,18 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 			t.Fatalf("winner: %q %v", result, err)
 		}
 		backupHas(t, local, []byte("local"))
+		if err := store.PruneEvents(ctx, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		history, err := store.History(ctx, pair.ID, 0, 100)
+		if err != nil || len(history) != 0 {
+			t.Fatalf("expired normal history: %+v %v", history, err)
+		}
+		conflicts, err := store.Conflicts(ctx, pair.ID, 0, 10)
+		if err != nil || len(conflicts) == 0 || conflicts[0].Path != "conflict" || conflicts[0].Outcome != "confirmed" {
+			t.Fatalf("retained conflict history: %+v %v", conflicts, err)
+		}
+		backupHas(t, local, []byte("local"))
 	})
 	t.Run("watch dispatches changes from both sides", func(t *testing.T) {
 		pair := pair

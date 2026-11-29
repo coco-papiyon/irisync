@@ -137,7 +137,7 @@ func archivePair(ctx context.Context, tx *sql.Tx, id string) error {
 	}
 	// Configured IDs reject NUL; archived IDs remain addressable via pair_archives.
 	archived := fmt.Sprintf("\x00archive:%d", revision)
-	for _, table := range []string{"pair_runtime_state", "pair_progress", "sync_files", "sync_queue", "transfer_attempts", "sync_audit", "pair_roots"} {
+	for _, table := range []string{"pair_runtime_state", "pair_progress", "sync_files", "sync_queue", "transfer_attempts", "sync_audit", "pair_roots", "sync_events", "sync_metrics"} {
 		if _, err := tx.ExecContext(ctx, "UPDATE "+table+" SET pair_id=? WHERE pair_id=?", archived, id); err != nil {
 			return err
 		}

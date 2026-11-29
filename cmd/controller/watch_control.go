@@ -18,12 +18,15 @@ import (
 type pairCommand struct {
 	Action string `json:"action"`
 	Pair   string `json:"pair"`
+	Before int64  `json:"before"`
+	Limit  int    `json:"limit"`
 }
 
 type pairReply struct {
 	Accepted bool                  `json:"accepted"`
 	Status   []syncplan.PairStatus `json:"status,omitempty"`
 	Error    string                `json:"error,omitempty"`
+	Data     any                   `json:"data,omitempty"`
 }
 
 type watchConfigSource struct {
@@ -34,16 +37,16 @@ type watchConfigSource struct {
 	startup    bool
 }
 
-func (s watchConfigSource) reload(manager *syncplan.PairManager) error {
+func (s watchConfigSource) reload(manager *syncplan.PairManager) (int, error) {
 	cfg, err := config.Load(s.configPath)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if _, err := databasePath(s.database, cfg.Pairs); err != nil {
-		return err
+		return 0, err
 	}
 	if _, err := databasePath(filepath.Join(s.ledger, ".irisync-ledger-root"), cfg.Pairs); err != nil {
-		return err
+		return 0, err
 	}
 	pairs := cfg.Pairs
 	if !s.startup {
@@ -55,17 +58,24 @@ func (s watchConfigSource) reload(manager *syncplan.PairManager) error {
 		for _, id := range s.pairIDs {
 			pair, exists := byID[id]
 			if !exists {
-				return errors.New("reloaded configuration is missing an explicitly selected pair")
+				return 0, errors.New("reloaded configuration is missing an explicitly selected pair")
 			}
 			pairs = append(pairs, pair)
 		}
 	}
-	return manager.Reload(pairs, cfg.Sync, cfg.Performance)
+	return cfg.HistoryRetentionDays, manager.Reload(pairs, cfg.Sync, cfg.Performance)
 }
 
 func runManagedWatch(ctx context.Context, engine syncplan.Executor, pairs []config.Pair, cfg *config.Config,
-	startup, interactive bool, reload func(*syncplan.PairManager) error, input io.Reader, stdout, stderr io.Writer) error {
+	startup, interactive bool, reload func(*syncplan.PairManager) (int, error), input io.Reader, stdout, stderr io.Writer) error {
 	var output sync.Mutex
+	engine.TelemetryError = func() {
+		output.Lock()
+		defer output.Unlock()
+		fmt.Fprintln(stderr, "could not persist synchronization history")
+	}
+	updateHistory, stopHistory := maintainHistory(ctx, engine.Store, cfg.HistoryRetentionDays, engine.TelemetryError)
+	defer stopHistory()
 	reportTo := stdout
 	if interactive {
 		reportTo = stderr
@@ -111,12 +121,14 @@ func runManagedWatch(ctx context.Context, engine syncplan.Executor, pairs []conf
 		}
 	}
 	if interactive {
-		return controlWatch(ctx, manager, func() error {
-			err := reload(manager)
+		return controlWatch(ctx, manager, engine.Store, func() error {
+			days, err := reload(manager)
 			if err != nil {
 				output.Lock()
 				fmt.Fprintln(stderr, "reload:", withoutPath(err))
 				output.Unlock()
+			} else {
+				updateHistory(days)
 			}
 			return err
 		}, input, stdout)
@@ -128,7 +140,7 @@ func startupRequest(policy config.Startup, saved state.Desired) state.Desired {
 	return syncplan.RequestedState(policy, saved)
 }
 
-func controlWatch(ctx context.Context, manager *syncplan.PairManager, reload func() error, input io.Reader, output io.Writer) error {
+func controlWatch(ctx context.Context, manager *syncplan.PairManager, store *state.Store, reload func() error, input io.Reader, output io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type lineResult struct {
@@ -170,6 +182,13 @@ func controlWatch(ctx context.Context, manager *syncplan.PairManager, reload fun
 			var reply pairReply
 			if err := json.Unmarshal([]byte(msg.line), &command); err != nil {
 				reply.Error = "invalid JSON command"
+			} else if isHistoryCommand(command.Action) {
+				data, err := queryHistory(ctx, store, command)
+				if err != nil {
+					reply.Error = withoutPath(err).Error()
+				} else {
+					reply.Accepted, reply.Data = true, data
+				}
 			} else {
 				status, err := handlePairCommand(manager, reload, command)
 				if err != nil {
