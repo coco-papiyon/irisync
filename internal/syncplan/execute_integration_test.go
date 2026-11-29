@@ -311,7 +311,49 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 		if err != nil || len(conflicts) == 0 || conflicts[0].Path != "conflict" || conflicts[0].Outcome != "confirmed" {
 			t.Fatalf("retained conflict history: %+v %v", conflicts, err)
 		}
+		detail, err := store.Conflict(ctx, conflicts[0].Attempt)
+		if err != nil || detail.Local == nil || detail.Remote == nil || detail.Winner == nil || *detail.Winner != "remote" ||
+			detail.Local.Size != 5 || detail.Remote.Size != 6 {
+			t.Fatalf("stored conflict evidence: %+v %v", detail, err)
+		}
+		diff, err := store.ConflictDiff(ctx, conflicts[0].Attempt)
+		if err != nil || !diff.Available || !strings.Contains(diff.Diff, "-local\n") || !strings.Contains(diff.Diff, "+remote\n") {
+			t.Fatalf("stored historical difference: %+v %v", diff, err)
+		}
 		backupHas(t, local, []byte("local"))
+	})
+	t.Run("recorded deletion conflict distinguishes absence from content", func(t *testing.T) {
+		const name = "delete-conflict"
+		if err := os.WriteFile(filepath.Join(local, name), []byte("common baseline"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := e.RunOnce(ctx, pair); err != nil || result.Unresolved != 0 {
+			t.Fatalf("initial copy: %+v %v", result, err)
+		}
+		if err := os.Remove(filepath.Join(local, name)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(agent, name), []byte("changed before deletion\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		preferLocal := pair
+		preferLocal.ConflictPriority = config.PreferLocal
+		if result, err := e.RunOnce(ctx, preferLocal); err != nil || result.Unresolved != 0 {
+			t.Fatalf("deletion conflict: %+v %v", result, err)
+		}
+		history, err := store.Conflicts(ctx, pair.ID, 0, 1)
+		if err != nil || len(history) != 1 || history[0].Path != name || history[0].Reason != string(DeleteAndUpdate) {
+			t.Fatalf("deletion audit: %+v %v", history, err)
+		}
+		detail, err := store.Conflict(ctx, history[0].Attempt)
+		if err != nil || detail.Local != nil || detail.Remote == nil || detail.Winner == nil || *detail.Winner != "local" {
+			t.Fatalf("absence evidence: %+v %v", detail, err)
+		}
+		diff, err := store.ConflictDiff(ctx, history[0].Attempt)
+		if err != nil || !diff.Available || !strings.Contains(diff.Diff, "+changed before deletion\n") {
+			t.Fatalf("deletion difference: %+v %v", diff, err)
+		}
+		backupHas(t, agent, []byte("changed before deletion\n"))
 	})
 	t.Run("watch dispatches changes from both sides", func(t *testing.T) {
 		pair := pair

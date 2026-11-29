@@ -113,10 +113,6 @@ func (e Endpoint) protect(next http.Handler) http.Handler {
 			writeProblem(w, http.StatusForbidden, "invalid_origin", "Origin is not permitted")
 			return
 		}
-		if r.URL.RawQuery != "" || r.URL.ForceQuery {
-			writeProblem(w, http.StatusBadRequest, "invalid_query", "This endpoint does not accept query parameters")
-			return
-		}
 		if location := r.URL.EscapedPath(); path.Clean(location) != location {
 			writeProblem(w, http.StatusNotFound, "not_found", "Endpoint not found")
 			return

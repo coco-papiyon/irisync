@@ -143,6 +143,9 @@ func (e Executor) Execute(ctx context.Context, pair config.Pair, d Decision, pri
 	if err := e.Store.BeginTransfer(ctx, a); err != nil {
 		return "", err
 	}
+	if planned.Action == Conflict && previous != nil {
+		e.saveConflictDiff(ctx, pair, r, local, other)
+	}
 	permit := func() error {
 		if r.Previous != nil {
 			if err := e.Store.RecordBackupReady(ctx, r.ID); err != nil {

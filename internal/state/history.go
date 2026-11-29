@@ -131,6 +131,18 @@ func validPage(before int64, limit int) error {
 }
 
 func (s *Store) History(ctx context.Context, pair string, before int64, limit int) ([]Event, error) {
+	return s.history(ctx, pair, "", "", before, limit)
+}
+
+func (s *Store) FileHistory(ctx context.Context, pair, path string, before int64, limit int) ([]Event, error) {
+	return s.history(ctx, pair, path, "file", before, limit)
+}
+
+func (s *Store) OperationHistory(ctx context.Context, pair string, before int64, limit int) ([]Event, error) {
+	return s.history(ctx, pair, "", "operation", before, limit)
+}
+
+func (s *Store) history(ctx context.Context, pair, path, kind string, before int64, limit int) ([]Event, error) {
 	if err := validPage(before, limit); err != nil {
 		return nil, err
 	}
@@ -138,7 +150,9 @@ func (s *Store) History(ctx context.Context, pair string, before int64, limit in
 		e.at,e.kind,e.outcome,e.path,e.operation_id,e.error_code
 		FROM sync_events AS e LEFT JOIN pair_archives AS a ON e.pair_id=(char(0)||'archive:'||a.id)
 		WHERE (?1='' OR coalesce(a.pair_id,e.pair_id)=?1) AND (?2=0 OR e.id<?2)
-		ORDER BY e.id DESC LIMIT ?3`, pair, before, limit)
+		  AND (?4='' OR e.path=?4)
+		  AND (?5='' OR (?5='file' AND e.path!='') OR (?5='operation' AND e.kind GLOB 'http_*'))
+		ORDER BY e.id DESC LIMIT ?3`, pair, before, limit, path, kind)
 	if err != nil {
 		return nil, err
 	}

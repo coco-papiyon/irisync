@@ -177,6 +177,9 @@ func (s *Store) ReleaseTransfer(ctx context.Context, a TransferAttempt) error {
 	if err := changed(result, err, "no unresolved transfer"); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM conflict_diffs WHERE attempt_id=?", a.ID); err != nil {
+		return err
+	}
 	result, err = tx.ExecContext(ctx, `UPDATE sync_queue SET status='waiting',retry_at=NULL WHERE id=? AND attempts=? AND status IN ('running','needs_verification')`, a.QueueID, a.Attempt)
 	if err := changed(result, err, "queue attempt changed"); err != nil {
 		return err

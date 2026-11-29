@@ -134,6 +134,7 @@ func serveHTTP(ctx context.Context, endpoint httpapi.Endpoint, cfg *config.Confi
 	publish(active, effective)
 	backend := httpapi.Backend{
 		Manager: manager, Store: engine.Store, Config: func() httpapi.Configuration { return *configView.Load() },
+		HistoryError: engine.TelemetryError,
 		// The HTTP operation worker serializes configuration mutations.
 		Reload: func() error {
 			next, err := source.load()
