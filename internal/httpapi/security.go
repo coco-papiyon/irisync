@@ -117,7 +117,7 @@ func (e Endpoint) protect(next http.Handler) http.Handler {
 			writeProblem(w, http.StatusNotFound, "not_found", "Endpoint not found")
 			return
 		}
-		if e.auth {
+		if e.auth && !(dashboardEnabled && publicDashboardPath(r) && (r.Method == http.MethodGet || r.Method == http.MethodHead)) {
 			authorization := r.Header.Values("Authorization")
 			if len(authorization) == 1 {
 				if scheme, value, ok := strings.Cut(authorization[0], " "); ok && strings.EqualFold(scheme, "Bearer") {

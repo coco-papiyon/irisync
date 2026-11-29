@@ -102,6 +102,10 @@ func New(ctx context.Context, endpoint Endpoint, backend Backend) (*API, error) 
 	mux.HandleFunc("/api/v1/conflicts/{id}", requireMethod(http.MethodGet, a.conflict))
 	mux.HandleFunc("/api/v1/conflicts/{id}/diff", requireMethod(http.MethodGet, a.conflictDiff))
 	mux.HandleFunc("/api/v1/conflicts/{id}/review", requireMethod(http.MethodPut, a.reviewConflict))
+	if dashboardEnabled {
+		mux.HandleFunc("/{$}", dashboard)
+		mux.HandleFunc("/assets/", dashboard)
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusNotFound, "not_found", "Endpoint not found")
 	})
