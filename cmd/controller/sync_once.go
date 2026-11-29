@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 
 	"github.com/coco-papiyon/irisync/internal/config"
 	"github.com/coco-papiyon/irisync/internal/scan"
@@ -88,7 +89,13 @@ func runSync(mode string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, withoutPath(err))
 		return 1
 	}
-	if _, err := databasePath(*ledger, cfg.Pairs); err != nil {
+	ledgerRoot := *ledger
+	checkLedger := ledgerRoot
+	if mode == "sync-watch" {
+		checkLedger = filepath.Join(ledgerRoot, ".irisync-ledger-root")
+	}
+	ledgerPath, err := databasePath(checkLedger, cfg.Pairs)
+	if err != nil {
 		fmt.Fprintln(stderr, withoutPath(err))
 		return 1
 	}
@@ -100,10 +107,14 @@ func runSync(mode string, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer store.Close()
-	engine := syncplan.Executor{Store: store, LocalLedger: *ledger,
+	if mode == "sync-watch" {
+		ledgerRoot = filepath.Dir(ledgerPath)
+	}
+	engine := syncplan.Executor{Store: store, LocalLedger: ledgerRoot,
 		LocalBackup: scan.BackupPolicy{Token: *backup, Cooperative: *cooperative}}
 	if mode == "sync-watch" {
-		err := runManagedWatch(ctx, engine, pairs, cfg, startup, controlStdin, os.Stdin, stdout, stderr)
+		source := watchConfigSource{configPath: *configPath, database: path, ledger: ledgerRoot, pairIDs: pairIDs, startup: startup}
+		err := runManagedWatch(ctx, engine, pairs, cfg, startup, controlStdin, source.reload, os.Stdin, stdout, stderr)
 		if err != nil {
 			fmt.Fprintln(stderr, withoutPath(err))
 			return 1

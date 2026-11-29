@@ -19,7 +19,7 @@ func testPairRun(ctx context.Context) *pairRun {
 	ctx, cancel := context.WithCancel(ctx)
 	draining, drain := context.WithCancel(ctx)
 	return &pairRun{ctx: ctx, cancel: cancel, draining: draining, drain: drain,
-		update: func(string, string, string) {}, reserve: func([2]scan.RootIdentity) error { return nil }}
+		update: func(string, string, string) {}, reserve: func(state.PairRoots) error { return nil }}
 }
 
 func TestPairStopClosesClaimsAndControlsActiveWork(t *testing.T) {

@@ -26,35 +26,50 @@ type PairManager struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	executor Executor
-	settings config.Sync
-	workers  int
-	slots    chan struct{}
+	slots    *workLimit
 	report   func(string, RunResult)
 	failure  func(string, error)
 
-	mu        sync.Mutex
-	pairs     map[string]*managedPair
-	order     []string
-	changed   chan struct{}
-	callbacks int
+	operations sync.Mutex
+	runtimeMu  sync.RWMutex
+	mu         sync.Mutex
+	pairs      map[string]*managedPair
+	order      []string
+	changed    chan struct{}
+	callbacks  int
+	reloading  bool
 }
 
 type managedPair struct {
-	config config.Pair
-	status PairStatus
-	run    *pairRun
-	roots  [2]scan.RootIdentity
-	err    error
+	config    config.Pair
+	status    PairStatus
+	run       *pairRun
+	roots     state.PairRoots
+	known     state.PairRoots
+	expected  state.PairRoots
+	reloading bool
+	options   *watchOptions
+	files     *workLimit
+	pending   changes
+	err       error
+}
+
+type watchOptions struct {
+	pair    config.Pair
+	sync    config.Sync
+	changed chan struct{}
 }
 
 type pairRun struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	draining context.Context
-	drain    context.CancelFunc
-	gate     sync.Mutex
-	update   func(actual, phase, connection string)
-	reserve  func([2]scan.RootIdentity) error
+	ctx         context.Context
+	cancel      context.CancelFunc
+	draining    context.Context
+	drain       context.CancelFunc
+	gate        sync.Mutex
+	update      func(actual, phase, connection string)
+	reserve     func(state.PairRoots) error
+	loadOptions func() *watchOptions
+	files       *workLimit
 }
 
 // admit serializes the start of a job with the accepted stop request.
@@ -67,16 +82,21 @@ func (r *pairRun) admit() bool {
 	return r.draining.Err() == nil && r.ctx.Err() == nil
 }
 
+func (r *pairRun) watchOptions() *watchOptions {
+	if r == nil || r.loadOptions == nil {
+		return nil
+	}
+	return r.loadOptions()
+}
+
 func NewPairManager(ctx context.Context, executor Executor, pairs []config.Pair, settings config.Sync, performance config.Performance,
 	report func(string, RunResult), failure func(string, error)) (*PairManager, error) {
 	settings = watchDefaults(settings)
-	if len(pairs) == 0 || performance.MaxConcurrentPairs < 1 || performance.MaxTransfersPerPair < 1 ||
-		settings.MinDelay <= 0 || settings.IdleDelay <= 0 || settings.MaxDelay < settings.MinDelay ||
-		settings.FullScanInterval <= 0 || settings.RetryInterval <= 0 {
-		return nil, errors.New("invalid watch configuration")
+	if err := validateWatchSettings(settings, performance); err != nil {
+		return nil, err
 	}
-	m := &PairManager{executor: executor, settings: settings, workers: performance.MaxTransfersPerPair,
-		slots: make(chan struct{}, min(len(pairs), performance.MaxConcurrentPairs)), report: report, failure: failure,
+	m := &PairManager{executor: executor,
+		slots: newWorkLimit(performance.MaxConcurrentPairs), report: report, failure: failure,
 		pairs: make(map[string]*managedPair, len(pairs)), changed: make(chan struct{})}
 	for _, pair := range pairs {
 		if pair.ID == "" || m.pairs[pair.ID] != nil {
@@ -90,11 +110,38 @@ func NewPairManager(ctx context.Context, executor Executor, pairs []config.Pair,
 		if desired == "" {
 			desired = state.Stopped
 		}
-		m.pairs[pair.ID] = &managedPair{config: pair, status: PairStatus{pair.ID, desired, "stopped", "none", "disconnected"}}
+		roots, err := executor.Store.PairRoots(ctx, pair.ID)
+		if err != nil {
+			return nil, err
+		}
+		m.pairs[pair.ID] = newManagedPair(pair, desired, roots, settings, performance.MaxTransfersPerPair)
 		m.order = append(m.order, pair.ID)
 	}
 	m.ctx, m.cancel = context.WithCancel(ctx)
 	return m, nil
+}
+
+func validateWatchSettings(settings config.Sync, performance config.Performance) error {
+	if performance.MaxConcurrentPairs < 1 || performance.MaxTransfersPerPair < 1 || settings.MinDelay <= 0 ||
+		settings.IdleDelay <= 0 || settings.MaxDelay < settings.MinDelay || settings.FullScanInterval <= 0 || settings.RetryInterval <= 0 {
+		return errors.New("invalid watch configuration")
+	}
+	return nil
+}
+
+func newManagedPair(pair config.Pair, desired state.Desired, roots state.PairRoots, settings config.Sync, workers int) *managedPair {
+	p := &managedPair{config: pair, known: roots, status: PairStatus{pair.ID, desired, "stopped", "none", "disconnected"},
+		files: newWorkLimit(workers), pending: newChanges(settings)}
+	p.setWatchOptions(pair, settings)
+	return p
+}
+
+func (p *managedPair) setWatchOptions(pair config.Pair, settings config.Sync) {
+	old := p.options
+	p.options = &watchOptions{pair: pair, sync: settings, changed: make(chan struct{})}
+	if old != nil {
+		close(old.changed)
+	}
 }
 
 func (m *PairManager) Start(id string) error { return m.request(id, state.Running, false) }
@@ -104,6 +151,8 @@ func (m *PairManager) Stop(id string, immediate bool) error {
 }
 
 func (m *PairManager) request(id string, desired state.Desired, immediate bool) error {
+	m.operations.Lock()
+	defer m.operations.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ctx.Err(); err != nil {
@@ -142,7 +191,12 @@ func (m *PairManager) request(id string, desired state.Desired, immediate bool) 
 func (m *PairManager) launch(pair *managedPair) {
 	ctx, cancel := context.WithCancel(m.ctx)
 	draining, drain := context.WithCancel(ctx)
-	r := &pairRun{ctx: ctx, cancel: cancel, draining: draining, drain: drain}
+	r := &pairRun{ctx: ctx, cancel: cancel, draining: draining, drain: drain, files: pair.files}
+	r.loadOptions = func() *watchOptions {
+		m.runtimeMu.RLock()
+		defer m.runtimeMu.RUnlock()
+		return pair.options
+	}
 	pair.run = r
 	pair.status.Actual, pair.status.Phase, pair.status.Connection = "starting", "none", "connecting"
 	r.update = func(actual, phase, connection string) {
@@ -152,11 +206,12 @@ func (m *PairManager) launch(pair *managedPair) {
 			pair.status.Actual, pair.status.Phase, pair.status.Connection = actual, phase, connection
 		}
 	}
-	r.reserve = func(roots [2]scan.RootIdentity) error { return m.reserve(pair, roots) }
+	r.reserve = func(roots state.PairRoots) error { return m.reserve(pair, roots) }
+	configuration, pending := pair.config, pair.pending
 	go func() {
 		defer cancel()
-		id := pair.config.ID
-		err := m.executor.runPair(r, pair.config, m.settings, m.workers, m.slots, func(result RunResult) {
+		id := configuration.ID
+		err := m.executor.runPair(r, configuration, pending, m.slots, func(result RunResult) {
 			if m.report != nil {
 				m.report(id, result)
 			}
@@ -168,8 +223,8 @@ func (m *PairManager) launch(pair *managedPair) {
 			pair.status.Actual = "error"
 			pair.err = err
 		}
-		pair.run, pair.roots = nil, [2]scan.RootIdentity{}
-		if stopped && pair.status.Desired == state.Running && m.ctx.Err() == nil {
+		pair.run, pair.roots = nil, state.PairRoots{}
+		if stopped && !pair.reloading && pair.status.Desired == state.Running && m.ctx.Err() == nil {
 			m.launch(pair)
 		}
 		notifyFailure := err != nil && !stopped && m.ctx.Err() == nil && m.failure != nil
@@ -212,7 +267,7 @@ func (m *PairManager) Status(id string) ([]PairStatus, error) {
 func (m *PairManager) Wait() error {
 	for {
 		m.mu.Lock()
-		active := m.callbacks != 0
+		active := m.callbacks != 0 || m.reloading
 		var result error
 		for _, id := range m.order {
 			p := m.pairs[id]
@@ -235,24 +290,26 @@ func (m *PairManager) Close() {
 	_ = m.Wait()
 }
 
-func (m *PairManager) reserve(pair *managedPair, roots [2]scan.RootIdentity) error {
+func (m *PairManager) reserve(pair *managedPair, roots state.PairRoots) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if pair.status.Actual == "stopping" || m.ctx.Err() != nil {
 		return context.Canceled
 	}
-	for _, root := range roots {
-		if len(root.IDs) == 0 || !root.Valid(root.IDs[0]) {
-			return errors.New("missing synchronization root identity")
-		}
+	if !roots.Valid() {
+		return errors.New("missing synchronization root identity")
 	}
 	if pair.roots[0].Host != "" {
-		for i, a := range pair.roots {
-			if a.Host != roots[i].Host || !slices.Equal(a.IDs, roots[i].IDs) {
-				return errors.New("synchronization root changed after watch loss")
-			}
+		if !sameRootLocations(pair.roots, roots) {
+			return errPairRootsChanged
 		}
 		return nil
+	}
+	if pair.expected.Valid() && !sameRootLocations(pair.expected, roots) {
+		return errPairRootsChanged
+	}
+	if pair.known.Valid() && !pair.known.SameDirectories(roots) {
+		return errPairRootsChanged
 	}
 	if rootsOverlap(roots[0], roots[1]) {
 		return errors.New("the pair's synchronization roots overlap")
@@ -270,9 +327,25 @@ func (m *PairManager) reserve(pair *managedPair, roots [2]scan.RootIdentity) err
 			}
 		}
 	}
-	pair.roots = roots
+	if !sameRootLocations(pair.known, roots) && m.executor.Store != nil {
+		if err := m.executor.Store.ApplyPairConfig(m.ctx, []state.PairConfigChange{{ID: pair.config.ID, Roots: roots}}); err != nil {
+			return err
+		}
+	}
+	pair.roots, pair.known, pair.expected = roots, roots, state.PairRoots{}
 	return nil
 }
+
+func sameRootLocations(a, b state.PairRoots) bool {
+	for i, root := range a {
+		if root.Host != b[i].Host || !slices.Equal(root.IDs, b[i].IDs) {
+			return false
+		}
+	}
+	return true
+}
+
+var errPairRootsChanged = errors.New("synchronization root changed; reload is required")
 
 func rootsOverlap(a, b scan.RootIdentity) bool {
 	return a.Host == b.Host && (slices.Contains(a.IDs, b.IDs[0]) || slices.Contains(b.IDs, a.IDs[0]))

@@ -127,7 +127,7 @@ func TestPairAndFileLimitsMakeProgressUnderLoad(t *testing.T) {
 	const pairs, files = 5, 300
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	slots := make(chan struct{}, 2)
+	slots := newWorkLimit(2)
 	var active, peak atomic.Int32
 	var arrived atomic.Int32
 	pairsTogether := make(chan struct{})

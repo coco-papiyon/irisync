@@ -384,6 +384,127 @@ func TestExecuteNewFileInBothDirections(t *testing.T) {
 			t.Fatalf("excluded baseline changed: %+v %t %v", current, found, err)
 		}
 	})
+	t.Run("reload preserves running pair and isolates replaced root", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		settings := testChanges().settings
+		settings.FullScanInterval = time.Hour
+		held := settings
+		held.MinDelay, held.MaxDelay = time.Hour, time.Hour
+		performance := config.Performance{MaxConcurrentPairs: 1, MaxTransfersPerPair: 2}
+		manager, err := NewPairManager(ctx, e, []config.Pair{pair}, held, performance, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer manager.Close()
+		if err := manager.Start(pair.ID); err != nil {
+			t.Fatal(err)
+		}
+		waitFor := func(description string, condition func() bool) {
+			t.Helper()
+			for !condition() {
+				select {
+				case <-ctx.Done():
+					t.Fatalf("did not observe %s", description)
+				case <-time.After(15 * time.Millisecond):
+				}
+			}
+		}
+		readRun := func() *pairRun {
+			manager.mu.Lock()
+			defer manager.mu.Unlock()
+			return manager.pairs[pair.ID].run
+		}
+		waitFor("initial watch", func() bool {
+			status, err := manager.Status(pair.ID)
+			return err == nil && status[0].Phase == "watching"
+		})
+		active := readRun()
+		invalid := pair
+		invalid.RemotePath = filepath.Join(base, "unauthorized")
+		if err := manager.Reload([]config.Pair{invalid}, held, performance); err == nil || readRun() != active {
+			t.Fatalf("invalid candidate changed running pair: %v", err)
+		}
+		// Existing sessions have already loaded their policy. Reject new watches
+		// while checking an exclusion-only reload against the same endpoint.
+		denied, err := json.Marshal([]remote.TransferRule{{Pair: pair.ID, Root: agent, Ledger: agentLedger,
+			Directions: []remote.Direction{remote.Download}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(policy, denied, 0600); err != nil {
+			t.Fatal(err)
+		}
+		exclusions := pair
+		exclusions.Exclude = []string{"**/*.tmp"}
+		reloadErr := manager.Reload([]config.Pair{exclusions}, held, performance)
+		if err := os.WriteFile(policy, rules, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if reloadErr == nil || readRun() != active {
+			t.Fatalf("unavailable candidate watch changed running pair: %v", reloadErr)
+		}
+		if err := manager.Reload([]config.Pair{exclusions}, held, performance); err != nil || readRun() == active {
+			t.Fatalf("valid exclusions did not rebuild the watch: %v", err)
+		}
+		active = readRun()
+		waitFor("watch with the new exclusions", func() bool {
+			status, err := manager.Status(pair.ID)
+			return err == nil && status[0].Phase == "watching"
+		})
+		unchanged := exclusions
+		unchanged.Startup = config.Stop
+		if err := manager.Reload([]config.Pair{unchanged}, settings, performance); err != nil || readRun() != active {
+			t.Fatalf("live option changed the watch: %v", err)
+		}
+		const name = "survives-reload"
+		content := []byte("accepted under prior configuration")
+		if err := os.WriteFile(filepath.Join(local, name), content, 0600); err != nil {
+			t.Fatal(err)
+		}
+		contains := func(root string) bool {
+			data, err := os.ReadFile(filepath.Join(root, name))
+			return err == nil && bytes.Equal(data, content)
+		}
+		waitFor("transfer after rejected reload", func() bool { return contains(agent) })
+		alias := unchanged
+		alias.SSH.Host = "alternative-fixture"
+		if err := manager.Reload([]config.Pair{alias}, settings, performance); err != nil {
+			t.Fatal(err)
+		}
+		if _, found, err := store.Baseline(ctx, pair.ID, name); err != nil || !found {
+			t.Fatalf("same roots discarded baseline: %v", err)
+		}
+		replacement := alias
+		replacement.LocalPath = filepath.Join(base, "replacement")
+		if err := os.Mkdir(replacement.LocalPath, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := manager.Reload([]config.Pair{replacement}, settings, performance); err != nil {
+			t.Fatal(err)
+		}
+		waitFor("copy into the new root", func() bool { return contains(replacement.LocalPath) })
+		if !contains(local) || !contains(agent) {
+			t.Fatal("changing roots removed existing file content")
+		}
+		if err := manager.Reload(nil, settings, performance); err != nil {
+			t.Fatal(err)
+		}
+		if all, err := manager.Status(""); err != nil || len(all) != 0 {
+			t.Fatalf("removed pair still in status: %+v %v", all, err)
+		}
+		if saved, err := store.Pair(ctx, pair.ID); err != nil || saved.Desired != state.Running {
+			t.Fatalf("removal changed saved desire: %+v %v", saved, err)
+		}
+		replacement.Startup = config.Restore
+		if err := manager.Reload([]config.Pair{replacement}, settings, performance); err != nil {
+			t.Fatal(err)
+		}
+		waitFor("readded watch", func() bool {
+			status, err := manager.Status(pair.ID)
+			return err == nil && status[0].Desired == state.Running && status[0].Phase == "watching"
+		})
+	})
 }
 
 func backupHas(t *testing.T, root string, want []byte) {

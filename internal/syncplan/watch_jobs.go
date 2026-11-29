@@ -27,6 +27,7 @@ type watchJob struct {
 	selected func(string) bool
 	control  *pairRun
 	scanCtx  context.Context
+	timing   config.Sync
 }
 
 type watchResult struct {
@@ -34,6 +35,7 @@ type watchResult struct {
 	discovered    []string
 	allDiscovered bool
 	recheck       bool
+	reschedule    bool
 	retries       map[string]time.Time
 	err           error
 }
@@ -47,7 +49,7 @@ func actionable(d Decision) bool {
 	return d.Action != Reobserve && (d.Action != Conflict || resolvable(d.Reason))
 }
 
-func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Filter, job watchJob, settings config.Sync, workers int) watchResult {
+func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Filter, job watchJob, settings config.Sync, workers *workLimit) watchResult {
 	var result watchResult
 	scanCtx := ctx
 	if job.scanCtx != nil {
@@ -247,9 +249,18 @@ func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Fi
 		stopDraining := context.AfterFunc(job.control.draining, stopDispatch)
 		defer stopDraining()
 	}
-	runFileJobs(dispatchCtx, workers, jobs, func(work fileJob) {
+	runLimitedFileJobs(dispatchCtx, workers, jobs, func(work fileJob) {
 		if !job.control.admit() {
 			return
+		}
+		if options := job.control.watchOptions(); options != nil {
+			if !sameFilePolicy(options.pair, pair) || (job.mode == watchApply && !sameWaitTiming(job.timing, options.sync)) {
+				mu.Lock()
+				result.reschedule = true
+				mu.Unlock()
+				stopDispatch()
+				return
+			}
 		}
 		outcome, retryAt, err := e.watchFile(fileCtx, pair, work, settings.RetryInterval, job.control)
 		mu.Lock()
@@ -270,6 +281,12 @@ func (e Executor) watchJob(ctx context.Context, pair config.Pair, filter scan.Fi
 			result.err = errors.Join(result.err, err)
 		}
 	})
+	if result.reschedule {
+		if job.mode == watchInitial {
+			result.allDiscovered, result.recheck = true, true
+		}
+		result.report.Unresolved++
+	}
 	if disconnect != nil {
 		result.err = disconnect
 		return result
@@ -333,6 +350,10 @@ func (e Executor) verifyWatchTransfers(ctx context.Context, pair config.Pair, fi
 	return result, nil
 }
 
+func sameFilePolicy(a, b config.Pair) bool {
+	return a.MaxFileSize == b.MaxFileSize && a.ConflictPriority == b.ConflictPriority
+}
+
 func queuedOnlyDecisions(local, agent scan.Inventory, queue map[string]state.QueueItem, plan []Decision) ([]Decision, error) {
 	var extra []Decision
 	unplanned := make(map[string]bool, len(queue))
@@ -363,32 +384,25 @@ func queuedOnlyDecisions(local, agent scan.Inventory, queue map[string]state.Que
 }
 
 func runFileJobs(ctx context.Context, limit int, jobs []fileJob, run func(fileJob)) {
-	if len(jobs) == 0 {
-		return
-	}
-	paths := make(chan fileJob)
+	runLimitedFileJobs(ctx, newWorkLimit(limit), jobs, run)
+}
+
+func runLimitedFileJobs(ctx context.Context, limit *workLimit, jobs []fileJob, run func(fileJob)) {
 	var workers sync.WaitGroup
-	for i := 0; i < min(limit, len(jobs)); i++ {
+	for _, job := range jobs {
+		release, err := limit.acquire(ctx)
+		if err != nil {
+			break
+		}
 		workers.Add(1)
-		go func() {
+		go func(job fileJob) {
 			defer workers.Done()
-			for job := range paths {
-				if ctx.Err() != nil {
-					return
-				}
+			defer release()
+			if ctx.Err() == nil {
 				run(job)
 			}
-		}()
+		}(job)
 	}
-send:
-	for _, job := range jobs {
-		select {
-		case paths <- job:
-		case <-ctx.Done():
-			break send
-		}
-	}
-	close(paths)
 	workers.Wait()
 }
 
@@ -426,6 +440,9 @@ func (e Executor) watchFile(ctx context.Context, pair config.Pair, job fileJob, 
 	// unresolved transfer was created for this attempt.
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	if options := control.watchOptions(); options != nil {
+		retry = options.sync.RetryInterval
+	}
 	at := time.Now().Add(retry)
 	queued, queueErr := e.Store.DeferVerifiedWork(settle, id, attempt, at)
 	if !queued {

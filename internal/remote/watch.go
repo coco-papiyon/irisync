@@ -15,6 +15,14 @@ const watchIdentityFeature = "watch-root-identity-v1"
 
 var ErrWatchUnavailable = errors.New("agent does not support filesystem monitoring")
 
+// ValidateWatchRequest checks the request and its wire size without a connection.
+func ValidateWatchRequest(request TransferRequest) error {
+	if !request.valid() {
+		return ErrProtocol
+	}
+	return sendControl(io.Discard, "watch", request.ID, &request, nil)
+}
+
 func Watch(ctx context.Context, pair config.Pair, request TransferRequest) (scan.Watch, error) {
 	return watch(ctx, pair, request, watchFeature)
 }

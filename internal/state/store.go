@@ -102,6 +102,18 @@ CREATE TABLE sync_audit (
 );
 `
 
+const schemaV4 = `
+CREATE TABLE pair_roots (
+    pair_id TEXT PRIMARY KEY NOT NULL,
+    identities BLOB NOT NULL
+);
+CREATE TABLE pair_archives (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pair_id TEXT NOT NULL,
+    archived_at TEXT NOT NULL
+);
+`
+
 type Store struct {
 	db   *sql.DB
 	lock *os.File
@@ -194,17 +206,14 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	switch {
-	case id == applicationID && version >= 1 && version <= 3:
-		if version == 3 {
-			return tx.Commit()
-		}
+	case id == applicationID && version >= 1 && version <= 4:
 		if version == 1 {
 			if _, err := tx.ExecContext(ctx, schemaV2); err != nil {
 				return err
 			}
 		}
-		return migrateV3(ctx, tx)
-	case id == applicationID && version > 3:
+		return migratePairRoots(ctx, tx, version)
+	case id == applicationID && version > 4:
 		return fmt.Errorf("unsupported state database version %d", version)
 	case id != 0 || version != 0:
 		return errors.New("file is not an Irisync state database")
@@ -225,15 +234,19 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d", applicationID)); err != nil {
 		return err
 	}
-	return migrateV3(ctx, tx)
+	return migratePairRoots(ctx, tx, 2)
 }
 
-func migrateV3(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, schemaV3); err != nil {
-		return err
+func migratePairRoots(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 3 {
+		if _, err := tx.ExecContext(ctx, schemaV3); err != nil {
+			return err
+		}
 	}
-	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 3"); err != nil {
-		return err
+	if version < 4 {
+		if _, err := tx.ExecContext(ctx, schemaV4+"PRAGMA user_version = 4"); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
