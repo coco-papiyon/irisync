@@ -43,8 +43,9 @@ type Issue struct {
 }
 
 type Result struct {
-	Files  []File
-	Issues []Issue
+	Files                []File
+	Issues               []Issue
+	ExcludedObservations int64
 }
 
 // Inventory includes directory observations for callers that must distinguish
@@ -126,6 +127,9 @@ func scanRoot(ctx context.Context, rootPath string, directories *[]string, rootI
 }
 
 func (s *scanner) record(relative string, kind IssueKind, err error) {
+	if kind == Excluded {
+		s.result.ExcludedObservations++
+	}
 	s.result.Issues = append(s.result.Issues, Issue{Path: relative, Kind: kind, Err: err})
 }
 
@@ -174,6 +178,7 @@ func (s *scanner) walk(directory *os.File, relative string, openCurrent func() (
 			continue
 		}
 		if s.filter.Excludes(child) {
+			s.result.ExcludedObservations++
 			continue
 		}
 		if collisions[name] {

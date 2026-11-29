@@ -76,4 +76,18 @@ controller sync-watch --config settings.yaml --startup --control-stdin --ledger 
 
 同じペア ID のルート実体を変更すると、以前の同期基準・キュー・履歴は旧世代として SQLite に保存され、新しいルートで初期同期を始める。旧ルートに未確定の転送や後片付け待ちがある場合は、その照合が終わるまでルート変更を拒否する。
 
+## 履歴とメトリクス
+
+通常イベントは既定で30日間保存する。YAML の `history.retention_days` で日数を変更でき、0 は期限なしを指定する。衝突や退避の監査記録、退避ファイル、転送の復旧情報、累計メトリクスは保持する。
+
+```text
+controller history --state-db settings.yaml.state.sqlite3 --pair documents --limit 50
+controller metrics --state-db settings.yaml.state.sqlite3 --pair documents
+controller conflicts --state-db settings.yaml.state.sqlite3 --pair documents
+```
+
+監視中は `--control-stdin` から `{"action":"history","pair":"documents","limit":50}` を送れる。`metrics` と `conflicts` も同じ形式で指定する。履歴は新しい順に返り、次のページは前ページ末尾の ID を `--before` または JSON の `before` に指定する。ペアの旧世代には `archived_generation` が付く。
+
+転送量は確定したファイル内容のサイズを方向別に集計する。再接続後に転送結果を確定した場合も一度だけ加算する。同期待ち件数と初期進捗は現在のキューと進捗を反映する。除外の値は走査で観測した延べ件数なので、同じパスを繰り返し走査すると増える。
+
 `sync-once` と `sync-watch` はペアの `exclude` を共通に使う。パターンはルートからの相対パスに対し、大文字・小文字を区別して照合する。`*.tmp` はルート直下、`**/*.tmp` はすべての階層が対象。除外ディレクトリの子も除外され、既存の基準を削除扱いにしない。内部退避・転送用の名前、シンボリックリンク、ジャンクションは常に同期対象外となる。

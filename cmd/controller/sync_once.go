@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"time"
 
 	"github.com/coco-papiyon/irisync/internal/config"
 	"github.com/coco-papiyon/irisync/internal/scan"
@@ -122,6 +123,8 @@ func runSync(mode string, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	pair := pairs[0]
+	engine.TelemetryError = func() { fmt.Fprintln(stderr, "could not persist synchronization history") }
+	pruneHistory(ctx, store, time.Now(), cfg.HistoryRetentionDays, engine.TelemetryError)
 	if recoverID != "" {
 		outcome, err := engine.Recover(ctx, pair, recoverID)
 		fmt.Fprintln(stdout, outcome)

@@ -181,7 +181,11 @@ func receiveInventory(in io.Reader, dirs *[]string) (scan.Result, error) {
 				return scan.Result{}, ErrProtocol
 			}
 			result.Issues = append(result.Issues, scan.Issue{Path: string(msg.Issue.Path), Kind: msg.Issue.Kind})
+			if msg.Issue.Kind == scan.Excluded {
+				result.ExcludedObservations++
+			}
 		case "complete":
+			result.ExcludedObservations = max(result.ExcludedObservations, msg.ExcludedObservations)
 			return result, nil
 		case "failure":
 			if msg.Code == "scan_failed" {

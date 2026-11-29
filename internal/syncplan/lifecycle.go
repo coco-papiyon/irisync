@@ -70,6 +70,7 @@ type pairRun struct {
 	reserve     func(state.PairRoots) error
 	loadOptions func() *watchOptions
 	files       *workLimit
+	record      func(state.Event, state.Counters)
 }
 
 // admit serializes the start of a job with the accepted stop request.
@@ -208,14 +209,24 @@ func (m *PairManager) launch(pair *managedPair) {
 	}
 	r.reserve = func(roots state.PairRoots) error { return m.reserve(pair, roots) }
 	configuration, pending := pair.config, pair.pending
+	r.record = func(event state.Event, delta state.Counters) {
+		event.Pair = configuration.ID
+		m.executor.record(ctx, event, delta)
+	}
 	go func() {
 		defer cancel()
 		id := configuration.ID
+		r.record(state.Event{Kind: "pair", Outcome: "started"}, state.Counters{})
 		err := m.executor.runPair(r, configuration, pending, m.slots, func(result RunResult) {
 			if m.report != nil {
 				m.report(id, result)
 			}
 		})
+		event, delta := state.Event{Kind: "pair", Outcome: "stopped", ErrorCode: errorCode(err)}, state.Counters{}
+		if err != nil && !errors.Is(err, context.Canceled) {
+			event.Outcome, delta.Errors = "failed", 1
+		}
+		r.record(event, delta)
 		m.mu.Lock()
 		stopped := pair.status.Actual == "stopping"
 		pair.status.Actual, pair.status.Phase, pair.status.Connection = "stopped", "none", "disconnected"

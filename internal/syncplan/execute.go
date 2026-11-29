@@ -30,6 +30,7 @@ type Executor struct {
 	Store                    *state.Store
 	LocalLedger              string // Trusted directory outside the configured roots.
 	LocalBackup              scan.BackupPolicy
+	TelemetryError           func()
 	localRootID, agentRootID string
 }
 

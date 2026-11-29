@@ -164,6 +164,8 @@ func applyResult(ctx context.Context, tx *sql.Tx, result ConfirmedResult, finger
 	if err != nil {
 		return err
 	}
+	event := Event{Pair: pair, Path: path, Kind: "baseline", Outcome: "confirmed", OperationID: fmt.Sprint(result.QueueID)}
+	delta := Counters{Applied: 1}
 	if result.TransferAttemptID != "" {
 		var evidence []byte
 		err := tx.QueryRowContext(ctx, `SELECT details FROM transfer_attempts
@@ -181,6 +183,24 @@ func applyResult(ctx context.Context, tx *sql.Tx, result ConfirmedResult, finger
 		}
 		if !sameTransferFile(details.Expected, result.Baseline) {
 			return errors.New("confirmed baseline differs from transfer evidence")
+		}
+		event.Kind, event.OperationID = "create", result.TransferAttemptID
+		switch {
+		case details.Delete:
+			event.Kind = "delete"
+		case details.Destination != nil:
+			event.Kind = "replace"
+		}
+		if !details.Delete {
+			switch details.Direction {
+			case "local-to-remote":
+				delta.SentBytes = result.Baseline.Size
+			case "remote-to-local":
+				delta.ReceivedBytes = result.Baseline.Size
+			}
+		}
+		if details.Conflict != "" {
+			delta.Conflicts = 1
 		}
 		old, err := readBaseline(tx.QueryRowContext(ctx, `SELECT kind,size,sha256,mtime,deleted FROM sync_files
 			WHERE pair_id=? AND relative_path=?`, pair, path))
@@ -239,6 +259,9 @@ func applyResult(ctx context.Context, tx *sql.Tx, result ConfirmedResult, finger
 		if _, err := completeInitialSync(ctx, tx, pair, result.ProgressGeneration, *result.InitialSyncCompletedAt); err != nil {
 			return err
 		}
+	}
+	if err := recordEvent(ctx, tx, event, delta); err != nil {
+		return err
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO sync_receipts(queue_id, fingerprint) VALUES (?, ?)", result.QueueID, fingerprint)
 	return err

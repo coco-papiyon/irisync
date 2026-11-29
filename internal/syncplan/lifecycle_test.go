@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -110,6 +111,13 @@ func TestSSHReconnectWaitsForRecoveryScan(t *testing.T) {
 			defer cancel()
 			r := testPairRun(ctx)
 			defer r.cancel()
+			var disconnects, reconnects int64
+			r.record = func(event state.Event, delta state.Counters) {
+				if event.Outcome == "disconnected" {
+					disconnects++
+				}
+				reconnects += delta.Reconnects
+			}
 			pending := testChanges()
 			var opens int
 			var restored, applied bool
@@ -138,6 +146,13 @@ func TestSSHReconnectWaitsForRecoveryScan(t *testing.T) {
 				}
 				return watchResult{}
 			})
+			wantReconnects := int64(1)
+			if failRecovery {
+				wantReconnects = 0
+			}
+			if disconnects != 1 || reconnects != wantReconnects {
+				t.Fatalf("connection history: disconnects=%d reconnects=%d", disconnects, reconnects)
+			}
 			if failRecovery {
 				if !errors.Is(err, incomplete) || applied || opens != 3 {
 					t.Fatalf("unsafe recovery: error=%v applied=%v opens=%d", err, applied, opens)
@@ -146,6 +161,31 @@ func TestSSHReconnectWaitsForRecoveryScan(t *testing.T) {
 				t.Fatalf("reconnect: error=%v restored=%v applied=%v opens=%d", err, restored, applied, opens)
 			}
 		})
+	}
+}
+
+func TestInitialSSHFailureDoesNotCountAsReconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	r := testPairRun(ctx)
+	defer r.cancel()
+	var attempts int
+	var outcomes []string
+	var reconnects int64
+	r.record = func(event state.Event, delta state.Counters) {
+		outcomes = append(outcomes, event.Outcome)
+		reconnects += delta.Reconnects
+	}
+	err := supervisePairWatch(r.ctx, r, watchInitial, testChanges(), scan.Filter{}, func(RunResult) { cancel() },
+		func(context.Context) (scan.Watch, scan.Watch, error) {
+			attempts++
+			if attempts <= 2 {
+				return scan.Watch{}, scan.Watch{}, remote.ErrConnection
+			}
+			return scan.Watch{RootID: "local"}, scan.Watch{RootID: "agent"}, nil
+		}, func(context.Context, string, string, watchJob) watchResult { return watchResult{} })
+	if err != nil || attempts != 3 || reconnects != 0 || !slices.Equal(outcomes, []string{"connect_failed", "connected"}) {
+		t.Fatalf("initial connection history: error=%v attempts=%d reconnects=%d outcomes=%v", err, attempts, reconnects, outcomes)
 	}
 }
 

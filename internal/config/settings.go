@@ -25,10 +25,11 @@ const (
 )
 
 type Config struct {
-	HTTPListen  string
-	Sync        Sync
-	Performance Performance
-	Pairs       []Pair
+	HTTPListen           string
+	Sync                 Sync
+	Performance          Performance
+	Pairs                []Pair
+	HistoryRetentionDays int
 }
 
 type Sync struct {
@@ -76,7 +77,8 @@ func Load(path string) (*Config, error) {
 
 func decodeConfig(root *yaml.Node, lookupEnv func(string) (string, bool)) (*Config, error) {
 	cfg := Config{
-		HTTPListen: "127.0.0.1:8080",
+		HistoryRetentionDays: 30,
+		HTTPListen:           "127.0.0.1:8080",
 		Sync: Sync{
 			MinDelay:         60 * time.Second,
 			IdleDelay:        5 * time.Second,
@@ -104,6 +106,9 @@ func decodeConfig(root *yaml.Node, lookupEnv func(string) (string, bool)) (*Conf
 		"performance": section(fields{
 			"max_concurrent_pairs":   read(&cfg.Performance.MaxConcurrentPairs, intValue),
 			"max_transfers_per_pair": read(&cfg.Performance.MaxTransfersPerPair, intValue),
+		}),
+		"history": section(fields{
+			"retention_days": read(&cfg.HistoryRetentionDays, historyRetentionValue),
 		}),
 		"pairs": func(node *yaml.Node, field string) error {
 			if err := requireType(node, yaml.SequenceNode, "!!seq", field, "expected a sequence"); err != nil {

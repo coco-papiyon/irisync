@@ -28,15 +28,16 @@ var (
 )
 
 type message struct {
-	Type     string             `json:"type"`
-	Version  int                `json:"version,omitempty"`
-	Features []string           `json:"features,omitempty"`
-	Root     string             `json:"root,omitempty"`
-	File     *scanFile          `json:"file,omitempty"`
-	Issue    *scanIssue         `json:"issue,omitempty"`
-	Code     string             `json:"code,omitempty"`
-	Transfer *transferControl   `json:"transfer,omitempty"`
-	Identity *scan.RootIdentity `json:"identity,omitempty"`
+	ExcludedObservations int64              `json:"excluded_observations,omitempty"`
+	Type                 string             `json:"type"`
+	Version              int                `json:"version,omitempty"`
+	Features             []string           `json:"features,omitempty"`
+	Root                 string             `json:"root,omitempty"`
+	File                 *scanFile          `json:"file,omitempty"`
+	Issue                *scanIssue         `json:"issue,omitempty"`
+	Code                 string             `json:"code,omitempty"`
+	Transfer             *transferControl   `json:"transfer,omitempty"`
+	Identity             *scan.RootIdentity `json:"identity,omitempty"`
 }
 
 type scanFile struct {
@@ -62,6 +63,9 @@ func compatible(m message) bool {
 }
 
 func (m message) validShape() bool {
+	if m.ExcludedObservations < 0 || (m.ExcludedObservations != 0 && m.Type != "complete") {
+		return false
+	}
 	negotiation := m.Version != 0 || len(m.Features) != 0
 	if m.Identity != nil && (m.Type != "watch-ready" || !m.Identity.Valid(m.Root)) {
 		return false

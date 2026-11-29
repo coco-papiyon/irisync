@@ -18,6 +18,7 @@ import (
 
 const applicationID = 0x49525359
 const busyTimeout = 5 * time.Second
+const schemaVersion = 5
 
 const schemaV1 = `
 CREATE TABLE pair_runtime_state (
@@ -190,7 +191,12 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	return &Store{db: db, lock: lock}, nil
 }
 
-func (s *Store) Close() error { return errors.Join(s.db.Close(), s.lock.Close()) }
+func (s *Store) Close() error {
+	if s.lock == nil {
+		return s.db.Close()
+	}
+	return errors.Join(s.db.Close(), s.lock.Close())
+}
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -206,14 +212,14 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	switch {
-	case id == applicationID && version >= 1 && version <= 4:
+	case id == applicationID && version >= 1 && version <= schemaVersion:
 		if version == 1 {
 			if _, err := tx.ExecContext(ctx, schemaV2); err != nil {
 				return err
 			}
 		}
-		return migratePairRoots(ctx, tx, version)
-	case id == applicationID && version > 4:
+		return migrateSchemas(ctx, tx, version)
+	case id == applicationID && version > schemaVersion:
 		return fmt.Errorf("unsupported state database version %d", version)
 	case id != 0 || version != 0:
 		return errors.New("file is not an Irisync state database")
@@ -234,10 +240,10 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d", applicationID)); err != nil {
 		return err
 	}
-	return migratePairRoots(ctx, tx, 2)
+	return migrateSchemas(ctx, tx, 2)
 }
 
-func migratePairRoots(ctx context.Context, tx *sql.Tx, version int) error {
+func migrateSchemas(ctx context.Context, tx *sql.Tx, version int) error {
 	if version < 3 {
 		if _, err := tx.ExecContext(ctx, schemaV3); err != nil {
 			return err
@@ -245,6 +251,11 @@ func migratePairRoots(ctx context.Context, tx *sql.Tx, version int) error {
 	}
 	if version < 4 {
 		if _, err := tx.ExecContext(ctx, schemaV4+"PRAGMA user_version = 4"); err != nil {
+			return err
+		}
+	}
+	if version < 5 {
+		if _, err := tx.ExecContext(ctx, schemaV5+"PRAGMA user_version = 5"); err != nil {
 			return err
 		}
 	}

@@ -16,6 +16,7 @@ import (
 type RunResult struct {
 	Applied    int
 	Unresolved int
+	excluded   int64
 }
 
 // RunOnce scans and processes a single pair. A failed or partial inventory
@@ -24,8 +25,9 @@ func (e Executor) RunOnce(ctx context.Context, pair config.Pair) (RunResult, err
 	return e.runSelection(ctx, pair, nil)
 }
 
-func (e Executor) runSelection(ctx context.Context, pair config.Pair, selected func(string) bool) (RunResult, error) {
-	var report RunResult
+func (e Executor) runSelection(ctx context.Context, pair config.Pair, selected func(string) bool) (report RunResult, runResultErr error) {
+	finish := e.startJob(ctx, pair.ID, "sync_once")
+	defer func() { finish(report, runResultErr) }()
 	filter, err := scan.NewFilter(pair.Exclude)
 	if err != nil {
 		return report, err
@@ -58,6 +60,7 @@ func (e Executor) runSelection(ctx context.Context, pair config.Pair, selected f
 		}
 	}
 	for _, inventory := range []scan.Inventory{local, remoteInventory} {
+		report.excluded += inventory.ExcludedObservations
 		for _, issue := range inventory.Issues {
 			if issue.Kind != scan.ReservedName && !filter.Excludes(issue.Path) && (selected == nil || issue.Path == "" || selected(issue.Path)) {
 				report.Unresolved++
@@ -87,6 +90,7 @@ func (e Executor) runSelection(ctx context.Context, pair config.Pair, selected f
 			continue
 		}
 		if d.Action == Reobserve || d.Action == Conflict && !resolvable(d.Reason) {
+			e.recordConflict(ctx, pair.ID, d)
 			report.Unresolved++
 			continue
 		}
@@ -107,6 +111,7 @@ func (e Executor) runSelection(ctx context.Context, pair config.Pair, selected f
 		}
 		attempt, err := e.Store.Claim(ctx, id, time.Now())
 		if err != nil {
+			e.recordFile(ctx, pair.ID, d.Path, id, "", err)
 			report.Unresolved++
 			runErr = errors.Join(runErr, err)
 			continue
@@ -121,6 +126,7 @@ func (e Executor) runSelection(ctx context.Context, pair config.Pair, selected f
 		default:
 			outcome, err = e.Execute(ctx, pair, d, prior, id, attempt)
 		}
+		e.recordFile(ctx, pair.ID, d.Path, id, outcome, err)
 		if outcome == TransferApplied && err == nil {
 			report.Applied++
 			continue
