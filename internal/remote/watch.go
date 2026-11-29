@@ -72,6 +72,10 @@ func startWatch(ctx context.Context, s *TransferSession, request TransferRequest
 				failures <- scan.ErrWatchRescan
 				return
 			}
+			if m.Type == "failure" && m.Code == "watch-overflow" {
+				failures <- errors.Join(scan.ErrWatchRescan, scan.ErrWatchOverflow)
+				return
+			}
 			if (m.Type != "watch-change" && m.Type != "watch-subtree") || scan.ValidateRelativePath(m.Root) != nil {
 				failures <- errors.Join(scan.ErrWatchRescan, ErrProtocol)
 				return
@@ -81,7 +85,7 @@ func startWatch(ctx context.Context, s *TransferSession, request TransferRequest
 			case <-ctx.Done():
 				return
 			default:
-				failures <- scan.ErrWatchRescan
+				failures <- errors.Join(scan.ErrWatchRescan, scan.ErrWatchOverflow)
 				return
 			}
 		}
@@ -126,10 +130,20 @@ func serveWatch(ctx context.Context, in io.ReadCloser, out io.Writer, policy Tra
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-watcher.Errors:
+		case err := <-watcher.Errors:
+			if errors.Is(err, scan.ErrWatchOverflow) {
+				return writeMessage(out, message{Type: "failure", Code: "watch-overflow"})
+			}
 			return writeMessage(out, message{Type: "failure", Code: "watch-rescan"})
 		case e, ok := <-watcher.Events:
 			if !ok {
+				select {
+				case err := <-watcher.Errors:
+					if errors.Is(err, scan.ErrWatchOverflow) {
+						return writeMessage(out, message{Type: "failure", Code: "watch-overflow"})
+					}
+				default:
+				}
 				return writeMessage(out, message{Type: "failure", Code: "watch-rescan"})
 			}
 			kind := "watch-change"
