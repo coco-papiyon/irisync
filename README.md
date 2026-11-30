@@ -5,3 +5,5 @@ Irisync の起動に管理者権限は不要です。Windows のローカル NTF
 コントローラーの YAML の書き方と設定項目は [設定リファレンス](docs/configuration.md) を参照してください。
 
 同期ダッシュボードを同梱したコントローラーのビルドと起動方法は [ダッシュボード](web/README.md) を参照してください。
+
+Windows・Linux の配布物の取得、Agent の導入・更新手順は [配布と導入](docs/distribution.md) を参照してください。

@@ -1,0 +1,14 @@
+server:
+  http:
+    listen: '127.0.0.1:8080'
+
+pairs:
+  - id: documents
+    startup: stop
+    local:
+      path: '/srv/irisync/documents'
+    remote:
+      path: 'C:\IrisyncData\documents'
+      ssh:
+        host: irisync-documents
+        use_ssh_config: true
