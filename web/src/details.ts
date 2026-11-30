@@ -96,17 +96,17 @@ export function errorMessage(error: unknown) {
   return '取得できませんでした。接続を確認して再試行してください。'
 }
 
-export function useQuery<T>(path: Ref<string>) {
-  const { read } = useDashboardContext()
+export function useQuery<T>(path: Ref<string>, { retainOnRefresh = false } = {}) {
+  const { read, sessionRevision } = useDashboardContext()
   const data = shallowRef<T>()
   const loading = ref(false)
   const error = ref('')
   const revision = ref(0)
-  watch([path, revision], async ([target], _, onCleanup) => {
+  watch([path, revision, sessionRevision], async ([target, , session], [previousTarget, , previousSession], onCleanup) => {
     const controller = new AbortController()
     onCleanup(() => controller.abort())
     const signal = controller.signal
-    data.value = undefined
+    if (!retainOnRefresh || target !== previousTarget || session !== previousSession) data.value = undefined
     error.value = ''
     loading.value = Boolean(target)
     if (!target) return

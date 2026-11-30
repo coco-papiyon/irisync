@@ -309,7 +309,7 @@ test('renders saved conflicts as text on narrow screens and reviews the selected
     local: { size: 12, sha256: 'a'.repeat(64), modified_at: row.started_at }, remote: null,
   } }))
   await page.route('**/api/v1/conflicts/text/diff', route => route.fulfill({ json: {
-    available: true, diff: '--- A\n+++ B\n@@ -1,1 +1,2 @@\n-<em>literal</em>\n+remote\n+second\n\\ No newline at end of file\n',
+    available: true, diff: '--- A\n+++ B\n@@ -1,1 +1,2 @@\n-<em>literal</em>\n+remote\n+second\n@@ -12,1 +13,0 @@\n-final local line\n\\ No newline at end of file\n',
   } }))
   await page.route('**/api/v1/conflicts/binary/diff', route => route.fulfill({ json: { available: false, reason: 'binary' } }))
   await page.route('**/api/v1/conflicts/text/review', route => {
@@ -325,6 +325,9 @@ test('renders saved conflicts as text on narrow screens and reviews the selected
   await expect(diff.getByText('− <em>literal</em>')).toBeVisible()
   await expect(diff.locator('em')).toHaveCount(0)
   await expect(diff.getByText('末尾改行なし')).toBeVisible()
+  const deletion = diff.getByRole('row', { name: /final local line/ })
+  await expect(deletion.getByRole('cell').nth(0)).toHaveText('12')
+  await expect(deletion.getByRole('cell').nth(2)).toHaveText('')
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
   await page.getByRole('button', { name: '確認済みにする' }).click()
   await expect(page.getByRole('row', { name: /text.txt.*確認済み/ })).toBeVisible()
@@ -373,10 +376,27 @@ test('tracks startup overrides, reloads configuration, and hides settings after 
   await reload.click()
   await expect(page.getByText(/設定が受理されませんでした/)).toBeVisible()
   await expect(page.getByText('20 B', { exact: true })).toBeVisible()
+  await page.getByLabel('次回の起動方針').selectOption('restore')
   await reload.click()
   await expect(page.getByText('30 B', { exact: true })).toBeVisible()
+  await expect(page.getByLabel('次回の起動方針')).toHaveValue('restore')
   await page.route('**/api/v1/config', route => route.fulfill({ status: 401, json: { error: { code: 'unauthorized' } } }))
   await page.getByRole('button', { name: '更新', exact: true }).click()
   await expect(page.getByLabel('アクセストークン')).toBeVisible()
   await expect(page.getByText('30 B', { exact: true })).toHaveCount(0)
+})
+
+test('refreshes the open detail page after browser back-forward restoration', async ({ page }) => {
+  let update = 1
+  await page.route('**/api/v1/events?*', route => route.fulfill({ json: { items: [{
+    id: update, pair_id: 'alpha', at: '2026-11-01T00:00:00Z', kind: 'version_' + update, outcome: 'confirmed',
+  }] } }))
+  await page.goto(url)
+  await page.getByRole('button', { name: '履歴', exact: true }).click()
+  await expect(page.getByText('version_1')).toBeVisible()
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
+  update = 2
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
+  await expect(page.getByText('version_2')).toBeVisible()
+  await expect(page.getByText('version_1')).toHaveCount(0)
 })

@@ -37,6 +37,7 @@ export function useDashboard() {
   const invalidToken = ref(false)
   const selectedID = ref('')
   const configRevision = ref(0)
+  const sessionRevision = ref(0)
   const notices = ref(new Map<string, Map<Action, Notice>>())
   const selected = computed(() => snapshot.value?.pairs.find(pair => pair.id === selectedID.value))
   const selectedNotices = computed(() => [...(notices.value.get(selectedID.value)?.values() ?? [])])
@@ -131,6 +132,7 @@ export function useDashboard() {
     connection.value = snapshot.value ? 'offline' : 'loading'
     const active = new AbortController()
     session = active
+    sessionRevision.value++
     void connect(active)
     for (const [pair, actions] of notices.value) {
       for (const [action, notice] of actions) {
@@ -282,7 +284,8 @@ export function useDashboard() {
 
   return {
     snapshot, connection, invalidToken, selected, selectedID, selectedNotices, authenticate: start, allowed, run,
-    read, configure, isPending, configRevision, notice: (pair: string, action: Action) => notices.value.get(pair)?.get(action),
+    read, configure, isPending, configRevision, sessionRevision,
+    notice: (pair: string, action: Action) => notices.value.get(pair)?.get(action),
   }
 }
 

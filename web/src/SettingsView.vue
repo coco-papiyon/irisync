@@ -6,14 +6,19 @@ import type { Configuration, Startup } from './api'
 import { useDashboardContext } from './useDashboard'
 
 const { connection, configure, isPending, notice, configRevision } = useDashboardContext()
-const { data, loading, error, refresh } = useQuery<Configuration>(ref('config'))
+const { data, loading, error, refresh } = useQuery<Configuration>(ref('config'), { retainOnRefresh: true })
 const pairID = ref('')
-const mode = ref<Startup>('restore')
+const draft = ref<Startup>()
 const pair = computed(() => data.value?.pairs.find(item => item.id === pairID.value))
+const mode = computed({
+  get: () => draft.value ?? pair.value?.startup_mode ?? 'restore',
+  set: (value: Startup) => { draft.value = value },
+})
 const reloadNotice = computed(() => notice('', 'reload'))
 const startupNotice = computed(() => notice(pairID.value, 'startup'))
 const ready = computed(() => connection.value === 'online' && !loading.value)
-const startupReady = computed(() => ready.value && !!pair.value && !isPending('', 'reload') && !isPending(pairID.value, 'startup'))
+const savingStartup = computed(() => isPending(pairID.value, 'startup'))
+const startupReady = computed(() => ready.value && !error.value && !!pair.value && !isPending('', 'reload') && !savingStartup.value)
 const labels: Record<string, string> = {
   sending: '送信中', queued: '受付済み', running: '処理中', succeeded: '完了', failed: '失敗',
   expired: '操作の照会期限が切れました。設定を更新して確認してください。',
@@ -24,8 +29,13 @@ const size = (value: number) => value === 0 ? '無制限' : number(value) + ' B'
 watch(data, value => {
   if (value && !value.pairs.some(item => item.id === pairID.value)) pairID.value = value.pairs[0]?.id ?? ''
 })
-watch(pair, value => { if (value) mode.value = value.startup_mode })
+watch(pairID, () => { draft.value = undefined })
+watch(startupNotice, value => { if (value?.state === 'succeeded') draft.value = undefined })
 watch(configRevision, refresh)
+
+function saveStartup(value: Startup | null) {
+  if (startupReady.value) configure(pairID.value, 'startup', value)
+}
 </script>
 
 <template>
@@ -59,17 +69,17 @@ watch(configRevision, refresh)
 
     <div v-if="data?.pairs.length" class="record-card">
       <h3>ペアの起動方針</h3>
-      <form class="record-form" @submit.prevent="configure(pairID, 'startup', mode)">
+      <form class="record-form" @submit.prevent="saveStartup(mode)">
         <label>ペア
           <select v-model="pairID"><option v-for="item in data.pairs" :key="item.id" :value="item.id">{{ item.id }}</option></select>
         </label>
         <label>次回の起動方針
-          <select v-model="mode">
+          <select v-model="mode" :disabled="savingStartup">
             <option value="start">開始</option><option value="stop">停止</option><option value="restore">前回の状態を復元</option>
           </select>
         </label>
         <button type="submit" :disabled="!startupReady">上書きを保存</button>
-        <button type="button" :disabled="!startupReady" @click="configure(pairID, 'startup', null)">上書きを解除</button>
+        <button type="button" :disabled="!startupReady" @click="saveStartup(null)">上書きを解除</button>
       </form>
       <dl v-if="pair" class="record-grid">
         <div><dt>反映中の起動方針</dt><dd>{{ { start: '開始', stop: '停止', restore: '前回の状態を復元' }[pair.startup_mode] }}</dd></div>
