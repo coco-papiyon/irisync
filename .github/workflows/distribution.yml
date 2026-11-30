@@ -6,6 +6,8 @@ on:
     paths:
       - '.github/workflows/distribution.yml'
       - 'scripts/build-distribution.ps1'
+      - 'scripts/acceptance-matrix.py'
+      - 'scripts/test-windows-openssh.py'
       - 'docs/distribution.md'
       - 'docs/examples/**'
 
@@ -44,8 +46,13 @@ jobs:
       - name: Smoke-test the packaged executables
         shell: pwsh
         run: |
+          $archive = 'dist/irisync-${{ matrix.target }}-amd64.zip'
+          $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw) -split '\s+')[0]
+          if ((Get-FileHash -LiteralPath $archive).Hash.ToLowerInvariant() -ne $expected) {
+            throw 'Distribution checksum did not match.'
+          }
           $root = Join-Path $env:RUNNER_TEMP 'irisync-distribution-smoke'
-          Expand-Archive -LiteralPath 'dist/irisync-${{ matrix.target }}-amd64.zip' -DestinationPath $root
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
           $suffix = if ('${{ matrix.target }}' -eq 'windows') { '.exe' } else { '' }
           $controller = Join-Path $root "irisync-controller$suffix"
           $agent = Join-Path $root "irisync-agent$suffix"
@@ -54,6 +61,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $agent --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise real Windows OpenSSH on NTFS
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          python ./scripts/test-windows-openssh.py (Join-Path $env:RUNNER_TEMP 'irisync-distribution-smoke')
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: irisync-${{ matrix.target }}-amd64

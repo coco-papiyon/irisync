@@ -31,7 +31,19 @@ python3 scripts/acceptance-matrix.py \
 | サイズ上限、名前衝突、除外 | 転送試験、`TestPlanProtectsCrossSideNamingAndUnverifiedAbsence`、`TestExclusionPatternSemantics` |
 | SSE、認証、同梱配信 | `TestAPIAsyncOperationsAndSSEReconnect`、`TestExternalEndpointRequiresTLSAndBearerForRESTAndSSE`、`TestDashboardIsPublicOnlyWhenEmbeddedAndKeepsAPIAuthorized`、Edge のダッシュボード試験 |
 
+第18章の確定事項は次の検証で確認する。
+
+| No. | 検証 |
+| --- | --- |
+| 1・2・6・8・10・12・17 | 配布物を使う OpenSSH の4組み合わせ。初回の双方異内容は `TestExecuteNewFileInBothDirections` の競合試験でも確認する |
+| 3・7 | `TestReceiverPreservesLateDestination`、`TestSourceRevalidatesNamedContent`、転送と復旧の試験 |
+| 4・5・13 | `TestExclusionPatternSemantics`、OS 別の走査試験、`TestPlanProtectsCrossSideNamingAndUnverifiedAbsence` |
+| 9・11・19・20 | HTTP API と SSE・同梱配信試験、Edge のダッシュボード試験 |
+| 14・15・16・18 | スケジューラー、SQLite、テレメトリーと設定上限の Go 試験 |
+
 ### 容量不足
+
+Issue #46 では依頼者の指示により容量不足の実機試験を省略した。以下は、専用ボリュームを用意できる環境で実施する場合の手順。
 
 受信ルートとその転送一時ファイルだけを専用の小容量 NTFS／ext4 ボリュームに置き、台帳と Controller の SQLite は十分な容量のある別領域に置きます。試験環境だけで Controller のサイズ制限を緩め、受信可能な初期版を確定させてから、受信側の空き容量より大きい内容を送ります。OS の容量不足を確認し、元と既存の受信版の SHA-256、SQLite 基準、退避の状態を比較します。空きを戻した後に再試行で収束することを確認します。既存テストの書き込み失敗シミュレーションと、実ボリュームの結果は区別して記録します。
 

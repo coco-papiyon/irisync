@@ -11,7 +11,6 @@ from pathlib import Path
 import selectors
 import socket
 import socketserver
-import subprocess
 import threading
 import time
 from urllib.parse import urlsplit
@@ -64,30 +63,19 @@ class RelaySession(socketserver.BaseRequestHandler):
 
 
 class Controller:
-    def __init__(self, url, windows_http):
+    def __init__(self, url):
         self.port = url.port
-        self.windows_http = windows_http
 
     def request(self, path, method="GET", payload=None, expected=200):
         body = json.dumps(payload) if payload is not None else None
-        if self.windows_http:
-            command = ["curl.exe", "--silent", "--show-error", "--max-time", "5", "--noproxy", "*",
-                       "--request", method, "--write-out", "\n%{http_code}"]
-            if body is not None:
-                command += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
-            response = subprocess.run(command + [f"http://127.0.0.1:{self.port}{path}"], input=body,
-                                      capture_output=True, encoding="utf-8", timeout=7, check=True).stdout
-            text, status = response.rsplit("\n", 1)
-            status = int(status)
-        else:
-            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-            try:
-                headers = {"Content-Type": "application/json"} if body is not None else {}
-                connection.request(method, path, body, headers)
-                response = connection.getresponse()
-                status, text = response.status, response.read()
-            finally:
-                connection.close()
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            headers = {"Content-Type": "application/json"} if body is not None else {}
+            connection.request(method, path, body, headers)
+            response = connection.getresponse()
+            status, text = response.status, response.read()
+        finally:
+            connection.close()
         if status != expected:
             raise RuntimeError(f"Expected HTTP {expected}, got {status}")
         return json.loads(text)
@@ -206,17 +194,19 @@ def exercise(args, controller, relay):
     until(lambda: controller.pair()["actual_state"] == "stopped", "graceful stop")
     winner = b"controller wins\n"
     loser = b"agent loses\n"
+    deleted_loser = b"agent updated before local deletion\n"
     modified = write(left, left_lock, "conflict.txt", winner)
     write(right, right_lock, "conflict.txt", loser)
-    modified_delete = write(left, left_lock, "delete-conflict.txt", winner)
-    with writer(right, right_lock):
-        (right / "delete-conflict.txt").unlink()
+    write(right, right_lock, "delete-conflict.txt", deleted_loser)
+    with writer(left, left_lock):
+        (left / "delete-conflict.txt").unlink()
     controller.operation("start")
     copied(right, "conflict.txt", winner, modified)
-    copied(right, "delete-conflict.txt", winner, modified_delete)
+    until(lambda: not (right / "delete-conflict.txt").exists(), "deletion winning the update conflict")
     for name in ("conflict.txt", "delete-conflict.txt"):
         until(lambda: audit(controller, name), "conflict audit")
-    until(lambda: any(item.read_bytes() == loser for item in (right / ".sync-conflicts").glob("*.backup")),
+    until(lambda: {loser, deleted_loser}.issubset(
+        item.read_bytes() for item in (right / ".sync-conflicts").glob("*.backup")),
           "losing version backup")
     print("PASS graceful stop, both conflict types, audit and backup", flush=True)
 
@@ -242,7 +232,6 @@ def main():
     parser.add_argument("--remote-root", type=Path, required=True)
     parser.add_argument("--local-flock", action="store_true")
     parser.add_argument("--remote-flock", action="store_true")
-    parser.add_argument("--windows-http", action="store_true", help="Use Windows curl from WSL for the loopback API")
     parser.add_argument("--relay-port", type=int, required=True)
     parser.add_argument("--ssh-host", required=True)
     parser.add_argument("--ssh-port", type=int, required=True)
@@ -255,7 +244,7 @@ def main():
         parser.error("The measured mtime tolerance must be between 0 and 1 second")
     if args.local_root.resolve() == args.remote_root.resolve():
         parser.error("Use separate local and remote roots")
-    controller = Controller(url, args.windows_http)
+    controller = Controller(url)
     with Relay(args.relay_port, (args.ssh_host, args.ssh_port)) as relay:
         thread = threading.Thread(target=relay.serve_forever, daemon=True)
         thread.start()
