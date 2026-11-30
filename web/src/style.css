@@ -86,3 +86,39 @@ dialog p { margin-block: 12px 18px; }
   .overview > div { padding: 8px; }
   .overview dt { font-size: .75rem; }
 }
+
+.section-nav { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+.section-nav [aria-current="page"] { background: #e9f1ff; border-color: #9eb8e3; color: #153a74; }
+.record-panel { padding: clamp(14px, 3vw, 24px); min-width: 0; }
+.record-panel > h2, .record-heading { margin-bottom: 16px; }
+.record-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.record-form { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-bottom: 16px; }
+.record-form label { display: grid; gap: 5px; min-width: 0; }
+.record-form input, .record-form select { min-height: 40px; }
+select { max-width: 100%; font: inherit; color: inherit; background: white; border: 1px solid #a4b1c0; border-radius: 6px; padding: 7px; }
+.table-scroll { overflow: auto; max-width: 100%; border: 1px solid var(--edge); border-radius: 7px; }
+.table-scroll table { width: 100%; border-collapse: collapse; text-align: left; }
+.table-scroll th, .table-scroll td { padding: 8px 12px; border-bottom: 1px solid var(--edge); vertical-align: top; }
+.table-scroll thead, .hunk { background: #f0f4fa; }
+.table-scroll tbody:last-child tr:last-child > * { border-bottom: 0; }
+.table-scroll td { overflow-wrap: anywhere; }
+.table-scroll small { display: block; color: var(--muted); }
+.pagination:not(:empty), .record-card, .query-error button { margin-top: 14px; }
+.record-card { padding: 14px; border: 1px solid var(--edge); border-radius: 7px; min-width: 0; overflow-wrap: anywhere; }
+.record-card p + .actions, .record-card dl + p { margin-top: 10px; }
+.record-card h4 { margin: 16px 0 8px; }
+.record-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 12px; margin-block: 12px; }
+.record-grid dd { font-weight: 620; }
+.record-grid .metadata { padding: 8px 10px; background: #f4f7fb; border-radius: 6px; }
+.record-grid .metadata h4 { margin-top: 0; }
+.file-path { font-weight: 700; }
+.difference td { padding: 4px 8px; }
+.difference .line-number { color: var(--muted); text-align: right; width: 1%; }
+.difference code, .table-scroll pre { white-space: pre; }
+.difference .removed { background: #ffebe8; }
+.difference .added { background: #e6f6ed; }
+@media (max-width: 430px) {
+  .record-form label { width: 100%; }
+  .table-scroll th, .table-scroll td { min-width: 84px; }
+  .difference .line-number { min-width: 32px; }
+}

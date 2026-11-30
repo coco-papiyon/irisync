@@ -126,7 +126,8 @@ func serveHTTP(ctx context.Context, endpoint httpapi.Endpoint, cfg *config.Confi
 			MaxTransfersPerPair: active.Performance.MaxTransfersPerPair, HistoryRetentionDays: active.HistoryRetentionDays,
 			Pairs: make([]httpapi.StartupView, 0, len(pairs))}
 		for _, pair := range pairs {
-			view.Pairs = append(view.Pairs, httpapi.StartupView{ID: pair.ID, Mode: pair.Startup})
+			view.Pairs = append(view.Pairs, httpapi.StartupView{ID: pair.ID, Mode: pair.Startup,
+				MaxFileSize: pair.MaxFileSize, ExcludeCount: len(pair.Exclude)})
 		}
 		configView.Store(view)
 	}

@@ -6,9 +6,12 @@
 npm --prefix web ci
 npm --prefix web run build
 go build -tags dashboard -o controller ./cmd/controller
+go build -o agent ./cmd/agent
 ~~~
 
-Windows では出力ファイルを `controller.exe` にします。`controller serve --config <設定ファイル> --ledger <台帳ディレクトリ>` を実行し、設定の `server.http.listen` に対応する URL の `/` を開きます。例えば既定の待受先なら `http://127.0.0.1:8080/` です。`--http-token-file` を指定した構成では、画面でトークンを入力します。配布先ではコントローラーの実行に Node.js は不要です。
+Windows では出力ファイルを `controller.exe` と `agent.exe` にします。Agent はリモートの OS に対応した別バイナリとして配置します。Controller 側に台帳ディレクトリを作成し、`controller serve --config <設定ファイル> --ledger <台帳ディレクトリ>` を実行します。設定の `server.http.listen` に対応する URL の `/` を開きます。例えば既定の待受先なら `http://127.0.0.1:8080/` です。`--http-token-file` を指定した構成では、画面でトークンを入力します。配布先では Controller と Agent の実行に Node.js は不要です。
+
+ヘッダー下のナビゲーションから履歴、メトリクス、競合、設定を開けます。起動方針は次回の起動から適用されます。除外やサイズ上限などを変更する場合は [設定リファレンス](../docs/configuration.md) に従って Controller の YAML を編集し、設定画面から再読込します。
 
 開発時はコントローラーを起動してから `npm --prefix web run dev` を実行します。Vite は API 要求を `http://127.0.0.1:8080` に転送します。別の待受先を使う場合は環境変数 `IRISYNC_DEV_API` を指定してください。
 
