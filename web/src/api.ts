@@ -18,7 +18,23 @@ export interface Pair {
   progress: Progress
 }
 
-export type Action = 'start' | 'stop' | 'immediate' | 'sync'
+export type PairAction = 'start' | 'stop' | 'immediate' | 'sync'
+export type Action = PairAction | 'startup' | 'reload'
+export type Startup = 'start' | 'stop' | 'restore'
+
+export interface Configuration {
+  listen: string
+  min_delay: string
+  idle_delay: string
+  max_delay: string
+  full_scan_interval: string
+  retry_interval: string
+  max_file_size: number
+  max_concurrent_pairs: number
+  max_transfers_per_pair: number
+  history_retention_days: number
+  pairs: { id: string; startup_mode: Startup; max_file_size: number; exclude_count: number }[]
+}
 
 export interface Operation {
   id: string

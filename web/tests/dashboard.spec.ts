@@ -122,6 +122,7 @@ test('shows counts, starts and stops, confirms immediate stopping, and reports f
   await expect(page.getByRole('button', { name: '手動同期' })).toBeDisabled()
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
 
+  await page.getByRole('button', { name: '設定', exact: true }).focus()
   await page.keyboard.press('Tab')
   await expect(page.getByRole('button', { name: /alpha/ })).toBeFocused()
   expect(await page.getByRole('button', { name: /alpha/ }).evaluate(el => getComputedStyle(el).outlineStyle)).toBe('solid')
@@ -245,4 +246,137 @@ test('resumes checking an accepted operation when the page returns from the back
   })
   await expect(page.getByText('開始 完了')).toBeVisible()
   expect(actionCount).toBe(1)
+})
+
+test('filters and pages history, ignores a superseded request, and displays archived metrics', async ({ page }) => {
+  let release: () => void = () => {}
+  const held = new Promise<void>(resolve => { release = resolve })
+  const event = (id: number, kind: string) => ({ id, pair_id: 'alpha', at: '2026-11-01T00:00:00Z', kind, outcome: 'confirmed' })
+  await page.route('**/api/v1/events?*', async route => {
+    const query = new URL(route.request().url()).searchParams
+    if (query.get('pair') === 'beta') {
+      await held
+      await route.fulfill({ json: { items: [event(9, 'stale_result')] } }).catch(() => {})
+      return
+    }
+    const kind = query.has('before') ? 'older_result' : 'newest_result'
+    await route.fulfill({ json: { items: [event(7, kind)], next_before: query.has('before') ? undefined : 7 } })
+  })
+  await page.route('**/api/v1/pairs/alpha/files/history?*', async route => {
+    const query = new URL(route.request().url()).searchParams
+    expect(query.get('path')).toBe('folder/name & space.txt')
+    await route.fulfill({ json: { items: [{ ...event(2, 'file_history'), path: query.get('path') }] } })
+  })
+  await page.route('**/api/v1/metrics', route => route.fulfill({ json: [{
+    pair_id: 'alpha', archived_generation: 3, applied_files: 2, failed_attempts: 1, errors: 0,
+    conflicts: 1, reconnects: 0, size_skip_attempts: 0, excluded_observations: 0, jobs: 3,
+    job_milliseconds: 123, pending_files: 0, scanned: 5, processed: 2, sent_bytes: 456, received_bytes: 789,
+  }] }))
+
+  await page.goto(url)
+  await page.getByRole('button', { name: '履歴', exact: true }).click()
+  await expect(page.getByText('newest_result')).toBeVisible()
+  await page.getByRole('button', { name: '次のページ' }).click()
+  await expect(page.getByText('older_result')).toBeVisible()
+  await expect(page.getByRole('button', { name: '次のページ' })).toHaveCount(0)
+  await page.getByRole('button', { name: '前のページ' }).click()
+  await expect(page.getByText('newest_result')).toBeVisible()
+  await page.getByLabel('ペア ID').fill('beta')
+  const stale = page.waitForRequest(request => request.url().includes('pair=beta'))
+  await page.getByRole('button', { name: '検索' }).click()
+  await stale
+  await page.getByLabel('ペア ID').fill('alpha')
+  await page.getByLabel('種別').selectOption('file')
+  await page.getByLabel('相対パス').fill('folder/name & space.txt')
+  await page.getByRole('button', { name: '検索' }).click()
+  await expect(page.getByText('file_history')).toBeVisible()
+  release()
+  await expect(page.getByText('file_history')).toBeVisible()
+  await expect(page.getByText('stale_result')).toHaveCount(0)
+  await page.getByRole('button', { name: 'メトリクス', exact: true }).click()
+  await expect(page.getByText('旧世代 3')).toBeVisible()
+  await expect(page.getByText('456 B')).toBeVisible()
+})
+
+test('renders saved conflicts as text on narrow screens and reviews the selected record', async ({ page }) => {
+  let reviewed = false
+  const row = { id: 2, pair_id: 'alpha', path: 'text.txt', started_at: '2026-11-01T00:00:00Z', outcome: 'confirmed', operation_id: 'text' }
+  await page.route('**/api/v1/conflicts?*', route => route.fulfill({ json: { items: [
+    { ...row, reviewed }, { ...row, id: 1, path: 'binary.dat', operation_id: 'binary', reviewed: false },
+  ] } }))
+  await page.route(/\/api\/v1\/conflicts\/(text|binary)$/, route => route.fulfill({ json: {
+    ...row, reviewed, winner: 'local', backup_side: 'remote',
+    local: { size: 12, sha256: 'a'.repeat(64), modified_at: row.started_at }, remote: null,
+  } }))
+  await page.route('**/api/v1/conflicts/text/diff', route => route.fulfill({ json: {
+    available: true, diff: '--- A\n+++ B\n@@ -1,1 +1,2 @@\n-<em>literal</em>\n+remote\n+second\n\\ No newline at end of file\n',
+  } }))
+  await page.route('**/api/v1/conflicts/binary/diff', route => route.fulfill({ json: { available: false, reason: 'binary' } }))
+  await page.route('**/api/v1/conflicts/text/review', route => {
+    expect(route.request().method()).toBe('PUT')
+    reviewed = true
+    return route.fulfill({ json: { reviewed } })
+  })
+  await page.setViewportSize({ width: 360, height: 800 })
+  await page.goto(url)
+  await page.getByRole('button', { name: '競合', exact: true }).click()
+  await page.getByRole('button', { name: 'text.txt' }).click()
+  const diff = page.getByRole('region', { name: '左右の差分' })
+  await expect(diff.getByText('− <em>literal</em>')).toBeVisible()
+  await expect(diff.locator('em')).toHaveCount(0)
+  await expect(diff.getByText('末尾改行なし')).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
+  await page.getByRole('button', { name: '確認済みにする' }).click()
+  await expect(page.getByRole('row', { name: /text.txt.*確認済み/ })).toBeVisible()
+  await page.getByRole('button', { name: 'binary.dat' }).click()
+  await expect(page.getByText('バイナリファイルです。')).toBeVisible()
+  await expect(diff).toHaveCount(0)
+})
+
+test('tracks startup overrides, reloads configuration, and hides settings after authorization is lost', async ({ page }) => {
+  let mode = 'stop'
+  let limit = 20
+  let reloads = 0
+  const requestedModes: (string | null)[] = []
+  await page.route('**/api/v1/config', route => route.fulfill({ json: {
+    listen: '127.0.0.1:8080', min_delay: '1s', idle_delay: '1s', max_delay: '1m', full_scan_interval: '10m', retry_interval: '5s',
+    max_file_size: 100, max_concurrent_pairs: 1, max_transfers_per_pair: 1, history_retention_days: 30,
+    pairs: [{ id: 'alpha', startup_mode: mode, max_file_size: limit, exclude_count: 2 }],
+  } }))
+  function accept(kind: string, pair_id?: string) {
+    const op: Operation = { id: String(++actionCount), kind, pair_id, state: 'queued' }
+    result = { ...op, state: 'succeeded' }
+    return op
+  }
+  await page.route('**/api/v1/pairs/alpha/startup', route => {
+    const next = route.request().postDataJSON().mode
+    expect(route.request().method()).toBe('PUT')
+    requestedModes.push(next)
+    mode = next ?? 'stop'
+    return route.fulfill({ status: 202, json: accept('startup', 'alpha') })
+  })
+  await page.route('**/api/v1/config/reload', route => {
+    const op = accept('reload')
+    if (++reloads === 1) result = { ...op, state: 'failed', error: { code: 'invalid_config' } }
+    else limit = 30
+    return route.fulfill({ status: 202, json: op })
+  })
+  await page.goto(url)
+  await page.getByRole('button', { name: '設定', exact: true }).click()
+  await expect(page.getByText('20 B', { exact: true })).toBeVisible()
+  await page.getByLabel('次回の起動方針').selectOption('start')
+  await page.getByRole('button', { name: '上書きを保存' }).click()
+  await expect(page.getByText(/起動方針 完了/)).toBeVisible()
+  await page.getByRole('button', { name: '上書きを解除' }).click()
+  await expect.poll(() => requestedModes).toEqual(['start', null])
+  const reload = page.getByRole('button', { name: 'YAML を再読込' })
+  await reload.click()
+  await expect(page.getByText(/設定が受理されませんでした/)).toBeVisible()
+  await expect(page.getByText('20 B', { exact: true })).toBeVisible()
+  await reload.click()
+  await expect(page.getByText('30 B', { exact: true })).toBeVisible()
+  await page.route('**/api/v1/config', route => route.fulfill({ status: 401, json: { error: { code: 'unauthorized' } } }))
+  await page.getByRole('button', { name: '更新', exact: true }).click()
+  await expect(page.getByLabel('アクセストークン')).toBeVisible()
+  await expect(page.getByText('30 B', { exact: true })).toHaveCount(0)
 })

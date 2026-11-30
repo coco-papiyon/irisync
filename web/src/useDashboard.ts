@@ -1,7 +1,8 @@
 import { createParser } from 'eventsource-parser'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, inject, onMounted, onUnmounted, ref } from 'vue'
+import type { InjectionKey } from 'vue'
 import { APIError, request } from './api'
-import type { Action, Operation, Snapshot } from './api'
+import type { Action, Operation, PairAction, Snapshot, Startup } from './api'
 
 type Connection = 'loading' | 'online' | 'offline' | 'auth'
 type Notice = {
@@ -35,6 +36,7 @@ export function useDashboard() {
   const connection = ref<Connection>('loading')
   const invalidToken = ref(false)
   const selectedID = ref('')
+  const configRevision = ref(0)
   const notices = ref(new Map<string, Map<Action, Notice>>())
   const selected = computed(() => snapshot.value?.pairs.find(pair => pair.id === selectedID.value))
   const selectedNotices = computed(() => [...(notices.value.get(selectedID.value)?.values() ?? [])])
@@ -44,7 +46,7 @@ export function useDashboard() {
   function apply(value: Snapshot) {
     snapshot.value = value
     for (const id of notices.value.keys()) {
-      if (!value.pairs.some(pair => pair.id === id)) notices.value.delete(id)
+      if (id && !value.pairs.some(pair => pair.id === id)) notices.value.delete(id)
     }
     if (!value.pairs.some(pair => pair.id === selectedID.value)) {
       selectedID.value = value.pairs[0]?.id ?? ''
@@ -165,10 +167,10 @@ export function useDashboard() {
     const kind = actionKind(action)
     const local = notices.value.get(pair)
     return [...(local?.values() ?? [])].some(notice => actionKind(notice.action) === kind && pending(notice.state)) ||
-      (snapshot.value?.operations.some(op => op.pair_id === pair && op.kind === kind && pending(op.state)) ?? false)
+      (snapshot.value?.operations.some(op => (op.pair_id ?? '') === pair && op.kind === kind && pending(op.state)) ?? false)
   }
 
-  function allowed(pair: string, action: Action) {
+  function allowed(pair: string, action: PairAction) {
     const current = snapshot.value?.pairs.find(item => item.id === pair)
     if (!current || connection.value !== 'online' || isPending(pair, action)) return false
     if (action === 'start') return current.desired_state === 'stopped' || current.actual_state === 'error'
@@ -177,26 +179,52 @@ export function useDashboard() {
     return current.desired_state === 'running' && current.actual_state === 'running' && current.connection_state === 'connected'
   }
 
-  async function run(pair: string, action: Action) {
+  function run(pair: string, action: PairAction) {
+    if (!allowed(pair, action)) return
+    const kind = actionKind(action)
+    const body = kind === 'stop' ? { immediate: action === 'immediate' } : undefined
+    void submit(pair, action, 'pairs/' + encodeURIComponent(pair) + '/' + kind, 'POST', body)
+  }
+
+  function configure(pair: string, action: 'startup' | 'reload', mode: Startup | null = null) {
+    if (connection.value !== 'online' || isPending(pair, action)) return
+    if (action === 'reload') void submit('', action, 'config/reload', 'POST')
+    else void submit(pair, action, 'pairs/' + encodeURIComponent(pair) + '/startup', 'PUT', { mode })
+  }
+
+  async function read<T>(path: string, signal: AbortSignal, init?: RequestInit): Promise<T> {
     const active = session
-    if (!active || active.signal.aborted || !allowed(pair, action)) return
+    if (!active) throw new Error('Session unavailable')
+    const combined = AbortSignal.any([signal, active.signal, AbortSignal.timeout(15_000)])
+    try {
+      const response = await request(path, token, combined, init)
+      const data: T = await response.json()
+      combined.throwIfAborted()
+      return data
+    } catch (error) {
+      if (error instanceof APIError && error.status === 401 && !combined.aborted) requireToken(active)
+      throw error
+    }
+  }
+
+  async function submit(pair: string, action: Action, path: string, method: string, body?: object) {
+    const active = session
+    if (!active || active.signal.aborted) return
 
     if (!notices.value.has(pair)) notices.value.set(pair, new Map())
     const actions = notices.value.get(pair)!
     actions.set(action, { action, state: 'sending' })
-    const kind = actionKind(action)
-    const body = kind === 'stop' ? JSON.stringify({ immediate: action === 'immediate' }) : undefined
     try {
-      const response = await request('pairs/' + encodeURIComponent(pair) + '/' + kind, token,
+      const response = await request(path, token,
         AbortSignal.any([active.signal, AbortSignal.timeout(15_000)]), {
-          method: 'POST',
+          method,
           headers: body ? { 'Content-Type': 'application/json' } : undefined,
-          body,
+          body: body && JSON.stringify(body),
         })
       if (response.status !== 202) throw new Error('Unexpected operation response')
       const operation: Operation = await response.json()
       if (active.signal.aborted || notices.value.get(pair) !== actions) return
-      actions.set(action, operationNotice(action, operation))
+      recordOperation(actions, action, operation)
       if (pending(operation.state)) void follow(pair, action, operation.id, actions, active)
     } catch (error) {
       if (active.signal.aborted || notices.value.get(pair) !== actions) return
@@ -211,9 +239,10 @@ export function useDashboard() {
     }
   }
 
-  function operationNotice(action: Action, operation: Operation): Notice {
-    return { action, state: operation.state, code: operation.error?.code,
-      operationID: pending(operation.state) ? operation.id : undefined }
+  function recordOperation(actions: Map<Action, Notice>, action: Action, operation: Operation) {
+    actions.set(action, { action, state: operation.state, code: operation.error?.code,
+      operationID: pending(operation.state) ? operation.id : undefined })
+    if ((action === 'startup' || action === 'reload') && operation.state === 'succeeded') configRevision.value++
   }
 
   async function follow(pair: string, action: Action, id: string, actions: Map<Action, Notice>, active: AbortController) {
@@ -224,7 +253,7 @@ export function useDashboard() {
       if (!isCurrent()) return
       const saved = latest()
       if (saved && !pending(saved.state)) {
-        actions.set(action, operationNotice(action, saved))
+        recordOperation(actions, action, saved)
         return
       }
       if (connection.value !== 'online') continue
@@ -233,7 +262,7 @@ export function useDashboard() {
           AbortSignal.any([active.signal, AbortSignal.timeout(15_000)]))
         const operation: Operation = await response.json()
         if (!isCurrent()) return
-        actions.set(action, operationNotice(action, operation))
+        recordOperation(actions, action, operation)
         if (!pending(operation.state)) return
       } catch (error) {
         if (!isCurrent()) return
@@ -243,12 +272,24 @@ export function useDashboard() {
         }
         if (error instanceof APIError && error.status === 404) {
           const saved = latest()
-          actions.set(action, saved && !pending(saved.state) ? operationNotice(action, saved) : { action, state: 'expired' })
+          if (saved && !pending(saved.state)) recordOperation(actions, action, saved)
+          else actions.set(action, { action, state: 'expired' })
           return
         }
       }
     }
   }
 
-  return { snapshot, connection, invalidToken, selected, selectedID, selectedNotices, authenticate: start, allowed, run }
+  return {
+    snapshot, connection, invalidToken, selected, selectedID, selectedNotices, authenticate: start, allowed, run,
+    read, configure, isPending, configRevision, notice: (pair: string, action: Action) => notices.value.get(pair)?.get(action),
+  }
+}
+
+export const dashboardKey: InjectionKey<ReturnType<typeof useDashboard>> = Symbol('dashboard')
+
+export function useDashboardContext() {
+  const dashboard = inject(dashboardKey)
+  if (!dashboard) throw new Error('Dashboard context unavailable')
+  return dashboard
 }

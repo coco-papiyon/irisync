@@ -35,8 +35,10 @@ type Configuration struct {
 }
 
 type StartupView struct {
-	ID   string         `json:"id"`
-	Mode config.Startup `json:"startup_mode"`
+	ID           string         `json:"id"`
+	Mode         config.Startup `json:"startup_mode"`
+	MaxFileSize  int64          `json:"max_file_size"`
+	ExcludeCount int            `json:"exclude_count"`
 }
 
 type Backend struct {
