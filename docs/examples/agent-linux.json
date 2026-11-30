@@ -1,0 +1,9 @@
+[
+  {
+    "pair": "documents",
+    "root": "/srv/irisync/documents",
+    "directions": ["local-to-remote", "remote-to-local"],
+    "ledger": "/var/lib/irisync/transfers",
+    "backup": { "token": "documents-backup", "cooperative": true }
+  }
+]

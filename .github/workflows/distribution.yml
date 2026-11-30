@@ -1,0 +1,76 @@
+name: Irisync Distribution
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/distribution.yml'
+      - 'scripts/build-distribution.ps1'
+      - 'scripts/acceptance-matrix.py'
+      - 'scripts/test-windows-openssh.py'
+      - 'docs/distribution.md'
+      - 'docs/examples/**'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package (${{ matrix.target }}-amd64)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows
+            runner: windows-2025
+          - target: linux
+            runner: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.22.5'
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build and package
+        shell: pwsh
+        run: ./scripts/build-distribution.ps1 -TargetOS '${{ matrix.target }}'
+      - name: Smoke-test the packaged executables
+        shell: pwsh
+        run: |
+          $archive = 'dist/irisync-${{ matrix.target }}-amd64.zip'
+          $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw) -split '\s+')[0]
+          if ((Get-FileHash -LiteralPath $archive).Hash.ToLowerInvariant() -ne $expected) {
+            throw 'Distribution checksum did not match.'
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'irisync-distribution-smoke'
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $suffix = if ('${{ matrix.target }}' -eq 'windows') { '.exe' } else { '' }
+          $controller = Join-Path $root "irisync-controller$suffix"
+          $agent = Join-Path $root "irisync-agent$suffix"
+          if (-not $suffix) { chmod +x $controller $agent }
+          & $controller --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $agent --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise real Windows OpenSSH on NTFS
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          python ./scripts/test-windows-openssh.py (Join-Path $env:RUNNER_TEMP 'irisync-distribution-smoke')
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: irisync-${{ matrix.target }}-amd64
+          path: |
+            dist/irisync-${{ matrix.target }}-amd64.zip
+            dist/irisync-${{ matrix.target }}-amd64.zip.sha256
+          if-no-files-found: error

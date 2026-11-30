@@ -1,0 +1,9 @@
+[
+  {
+    "pair": "documents",
+    "root": "C:\\IrisyncData\\documents",
+    "directions": ["local-to-remote", "remote-to-local"],
+    "ledger": "C:\\IrisyncState\\transfers",
+    "backup": { "token": "documents-backup" }
+  }
+]
