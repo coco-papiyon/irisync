@@ -67,6 +67,7 @@ def main():
     if os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("Run this helper on a disposable GitHub-hosted Windows runner.")
     openssh = Path(os.environ["SystemRoot"]) / "System32" / "OpenSSH"
+    os.environ["PATH"] = str(openssh) + os.pathsep + os.environ["PATH"]
     package = Path(sys.argv[1]).resolve(strict=True)
     runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     filesystem = ctypes.create_unicode_buffer(16)
@@ -92,7 +93,7 @@ def main():
         write(root / "known_hosts", f"irisync-acceptance {' '.join(public_key)}\n")
         policy = root / "agent.json"
         write(policy, json.dumps([{
-            "pair": "acceptance", "root": str(remote), "ledger": str(root / "agent-ledger"),
+            "pair": "acceptance", "root": remote.as_posix(), "ledger": str(root / "agent-ledger"),
             "directions": ["local-to-remote", "remote-to-local"], "backup": {"token": "acceptance-backup"},
         }]))
         server_config = root / "sshd_config"
@@ -100,7 +101,7 @@ def main():
         write(server_config, f"Port {ssh_port}\nListenAddress 127.0.0.1\nPasswordAuthentication no\n"
               f"KbdInteractiveAuthentication no\nStrictModes no\nHostKey \"{(root/'key-host').as_posix()}\"\n"
               f"AuthorizedKeysFile \"{(root/'key-client.pub').as_posix()}\"\n"
-              f"PidFile \"{(root/'sshd.pid').as_posix()}\"\nDisableForwarding yes\nPermitTTY no\n"
+              f"PidFile \"{(root/'sshd.pid').as_posix()}\"\nDisableForwarding yes\nPermitTTY no\nLogLevel VERBOSE\n"
               f"SetEnv IRISYNC_AGENT_TRANSFER_CONFIG={policy.as_posix()}\nForceCommand {agent} --stdio\n")
         settings = root / "controller.yaml"
         write(settings, f"server: {{http: {{listen: '127.0.0.1:{http_port}'}}}}\n"
@@ -126,19 +127,25 @@ def main():
                 [controller, "serve", "--config", settings, "--ledger", root / "controller-ledger",
                  "--backup-token", "acceptance-backup"], http_port, root / "controller.log"
             ):
-                subprocess.run([
+                result = subprocess.run([
                     sys.executable, Path(__file__).with_name("acceptance-matrix.py"),
                     "--url", f"http://127.0.0.1:{http_port}",
                     "--local-root", local, "--remote-root", remote,
                     "--relay-port", str(relay_port), "--ssh-host", "127.0.0.1", "--ssh-port", str(ssh_port),
                     "--mtime-tolerance-ns", str(tolerance),
-                ], check=True, timeout=180, creationflags=HIDDEN)
+                ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                    timeout=180, creationflags=HIDDEN)
+                for line in result.stdout.splitlines():
+                    if line.startswith(("PASS ", "RuntimeError:")):
+                        print(line, flush=True)
+                result.check_returncode()
         except (RuntimeError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
             for name in ("sshd.log", "controller.log"):
                 log = root / name
                 if log.exists():
                     lines = log.read_text(errors="replace").splitlines()
-                    markers = ("listening", "Permission denied", "Authentication", "could not", "fatal", "failed")
+                    markers = ("listening", "Accepted publickey", "Permission denied", "Authentication",
+                               "could not", "fatal", "failed", "Starting session")
                     for marker in markers:
                         if any(marker.lower() in line.lower() for line in lines):
                             print(f"{name}: {marker}", flush=True)

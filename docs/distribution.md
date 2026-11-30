@@ -35,7 +35,7 @@ chmod +x irisync/irisync-controller irisync/irisync-agent
 ## Controller を起動する
 
 1. Controller の通常ユーザーが使う OpenSSH 設定に Agent の接続先エイリアスを登録します。鍵のパスと SSH ユーザーは実環境の値を使い、サーバーのホスト鍵を別経路で照合してから `known_hosts` に登録します。
-2. [設定例](examples/) をコピーし、ペア ID と Agent のルートをポリシーに合わせます。Controller の同期ルートと、その外にある台帳ディレクトリを作成します。[設定リファレンス](configuration.md) を参照してください。
+2. [設定例](examples/) をコピーし、ペア ID と Agent のルートをポリシーに合わせます。Windows の Agent ルートは、パス区切りや大文字・小文字を含め、Controller とポリシーで同じ表記を使います。Controller の同期ルートと、その外にある台帳ディレクトリを作成します。[設定リファレンス](configuration.md) を参照してください。
 3. `irisync-controller scan-remote --config settings.yaml --pair documents` で SSH 経由の走査を確認してから Controller を起動します。Linux の受信ルートを使う場合は `--cooperative-writers` を指定します。Windows では実行ファイル名を `irisync-controller.exe` にします。
 
 ~~~sh
